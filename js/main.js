@@ -35,10 +35,11 @@ const SCHEMA = [
   {
     id: 'thick', title: '두께', tag: 'W · CMY',
     fields: [
-      { key: 'wMin', label: '화이트 최소 두께', unit: 'mm', min: 0.2, max: 3, step: 0.05, def: 0.6 },
-      { key: 'wMax', label: '화이트 최대 두께', unit: 'mm', min: 0.5, max: 8, step: 0.05, def: 2.4 },
+      { key: 'wBase', label: '빛 쪽 화이트 (평평한 바닥)', unit: 'mm', min: 0, max: 2, step: 0.05, def: 0.4, hint: '베드에 닿는 평평한 면. 빛을 고르게 퍼뜨립니다.' },
+      { key: 'wMin', label: '보는 쪽 화이트 최소', unit: 'mm', min: 0.1, max: 3, step: 0.05, def: 0.4, hint: '색층을 덮는 최소 두께. 불을 끄면 흰색으로 보입니다.' },
+      { key: 'wMax', label: '보는 쪽 화이트 최대', unit: 'mm', min: 0.5, max: 8, step: 0.05, def: 2.4 },
       { key: 'cMax', label: '색층 최대 두께 (각)', unit: 'mm', min: 0, max: 2, step: 0.05, def: 0.8 },
-      { key: 'order', label: '색층 순서 (앞면 → 뒤)', type: 'select', options: ORDERS, def: 'CMY' },
+      { key: 'order', label: '색층 순서 (빛 쪽 → 보는 쪽)', type: 'select', options: ORDERS, def: 'CMY' },
     ],
   },
   {
@@ -491,9 +492,8 @@ function updateWarnings(grid) {
   if (P.pixel < P.nozzle / 2) w.push(`픽셀(${P.pixel} mm)이 노즐 지름의 절반보다 작습니다. 프린터가 표현하지 못하는 디테일이 생깁니다.`);
   if (P.layer > P.nozzle * 0.8) w.push(`레이어 높이(${P.layer})가 노즐 지름의 80%를 넘습니다.`);
   if (P.firstLayer > P.nozzle * 0.8) w.push(`첫 레이어(${P.firstLayer})가 노즐 지름의 80%를 넘습니다.`);
-  if (P.wMax <= P.wMin) w.push('화이트 최대 두께가 최소 두께보다 커야 명암이 생깁니다.');
+  if (P.wMax <= P.wMin) w.push('보는 쪽 화이트 최대 두께가 최소 두께보다 커야 명암이 생깁니다.');
   if (P.cMax > 0 && P.cMax < P.layer) w.push('색층 최대 두께가 레이어 높이보다 얇아 색이 거의 표현되지 않습니다.');
-  if (P.cMax > 0 && P.cMax < P.firstLayer && P.order) w.push('첫 레이어가 색층 최대 두께보다 두꺼워 앞면 색이 양자화로 사라질 수 있습니다. 첫 레이어를 낮추세요.');
   $('#warns').replaceChildren(...w.map((t) => h('li', {}, svgIcon('i-alert'), h('span', {}, t))));
 }
 const svgIcon = (id) => {

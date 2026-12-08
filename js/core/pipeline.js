@@ -5,8 +5,8 @@
 //    through so that the backlit transmission matches the pixel (Beer–Lambert model,
 //    projected coordinate descent, box constrained)
 // 3. smooth the color maps to what the nozzle can draw
-// 4. stack the bodies (front → back: color order, then white) and snap every
-//    interface to the printer's layer grid (optionally error-diffused)
+// 4. stack the bodies from the bed (= flat light side): white base, colors, white relief
+//    (viewing side), and snap every interface to the layer grid (optionally error-diffused)
 // 5. simulate the backlit result from the quantized stack
 
 import { srgbToLinear, linearToSrgb, filamentAlpha } from './color.js';
@@ -160,13 +160,19 @@ export function processImage(P, rgba, nx, ny, progress = () => {}) {
   const NY = ny + 2 * bp;
   const NN = NX * NY;
   const order = (ORDERS.includes(P.order) ? P.order : 'CMY').split('').map((ch) => LETTER_TO_BODY[ch]);
-  const bot = [0, 1, 2, 3].map(() => new Uint16Array(NN));
-  const top = [0, 1, 2, 3].map(() => new Uint16Array(NN));
+  // every body is a list of interval layers per pixel; colors use one, white uses two
+  // (flat base on the light side + relief on the viewing side)
+  const mk = () => ({ bot: new Uint16Array(NN), top: new Uint16Array(NN) });
+  const L = [[mk()], [mk()], [mk()], [mk(), mk()]];
 
-  // continuous cumulative interfaces in "level units"
+  // light-side white base: constant, snapped to the layer grid
+  const kb = Math.max(0, Math.round(lv.u(Math.max(0, P.wBase || 0))));
+  const zb = lv.z(kb);
+
+  // continuous cumulative interfaces (from the bed) in "level units"
   const U = [new Float32Array(N), new Float32Array(N), new Float32Array(N)];
   for (let i = 0; i < N; i++) {
-    let z = 0;
+    let z = zb;
     for (let s = 0; s < 3; s++) {
       z += solC[order[s]][i];
       U[s][i] = lv.u(z);
@@ -184,7 +190,7 @@ export function processImage(P, rgba, nx, ny, progress = () => {}) {
           const x = ltr ? xi : nx - 1 - xi;
           const i = y * nx + x;
           const want = u[i] + err[i];
-          const q = Math.max(0, Math.round(want));
+          const q = Math.max(kb, Math.round(want));
           k[i] = q;
           const e = want - q;
           const dx = ltr ? 1 : -1;
@@ -197,12 +203,13 @@ export function processImage(P, rgba, nx, ny, progress = () => {}) {
         }
       }
     } else {
-      for (let i = 0; i < N; i++) k[i] = Math.max(0, Math.round(u[i]));
+      for (let i = 0; i < N; i++) k[i] = Math.max(kb, Math.round(u[i]));
     }
   }
 
   let maxTop = 0;
   const minWhite = P.wMin - 1e-6;
+  const W0 = L[3][0], W1 = L[3][1];
   for (let y = 0; y < ny; y++) {
     for (let x = 0; x < nx; x++) {
       const i = y * nx + x;
@@ -211,17 +218,47 @@ export function processImage(P, rgba, nx, ny, progress = () => {}) {
       const k3 = Math.max(k2, K[2][i]);
       let k4 = Math.round(lv.u(lv.z(k3) + P.wMin + solW[i]));
       while (lv.z(k4) - lv.z(k3) < minWhite) k4++;
+      if (k4 <= k3) k4 = k3 + 1; // the viewing side is always covered by white
       const g = (y + bp) * NX + (x + bp);
-      bot[order[0]][g] = 0;
-      top[order[0]][g] = k1;
-      bot[order[1]][g] = k1;
-      top[order[1]][g] = k2;
-      bot[order[2]][g] = k2;
-      top[order[2]][g] = k3;
-      bot[3][g] = k3;
-      top[3][g] = k4;
+      L[order[0]][0].bot[g] = kb;
+      L[order[0]][0].top[g] = k1;
+      L[order[1]][0].bot[g] = k1;
+      L[order[1]][0].top[g] = k2;
+      L[order[2]][0].bot[g] = k2;
+      L[order[2]][0].top[g] = k3;
+      if (k3 === kb) {
+        // no color here: base and relief are one solid column
+        W0.bot[g] = 0; W0.top[g] = k4;
+      } else {
+        W0.bot[g] = 0; W0.top[g] = kb;
+        W1.bot[g] = k3; W1.top[g] = k4;
+      }
       if (k4 > maxTop) maxTop = k4;
     }
+  }
+  // A white column whose top lands exactly on a neighbour's relief bottom would touch it
+  // along a single edge (non-manifold). Raise such tops by one layer until none is left.
+  for (let pass = 0; pass < 8; pass++) {
+    let changed = 0;
+    for (let y = 0; y < ny; y++) {
+      for (let x = 0; x < nx; x++) {
+        const g = (y + bp) * NX + (x + bp);
+        const upper = W1.top[g] > W1.bot[g] ? W1 : W0;
+        const t = upper.top[g];
+        for (let d = 0; d < 4; d++) {
+          const xx = x + (d === 0 ? 1 : d === 1 ? -1 : 0), yy = y + (d === 2 ? 1 : d === 3 ? -1 : 0);
+          if (xx < 0 || yy < 0 || xx >= nx || yy >= ny) continue;
+          const h = (yy + bp) * NX + (xx + bp);
+          if (W1.top[h] > W1.bot[h] && W1.bot[h] === t) {
+            upper.top[g] = t + 1;
+            if (t + 1 > maxTop) maxTop = t + 1;
+            changed++;
+            break;
+          }
+        }
+      }
+    }
+    if (!changed) break;
   }
   let frameK = maxTop;
   if (P.frameT > 0) {
@@ -232,8 +269,8 @@ export function processImage(P, rgba, nx, ny, progress = () => {}) {
       for (let x = 0; x < NX; x++) {
         if (x >= bp && x < bp + nx && y >= bp && y < bp + ny) continue;
         const g = y * NX + x;
-        bot[3][g] = 0;
-        top[3][g] = frameK;
+        W0.bot[g] = 0;
+        W0.top[g] = frameK;
       }
     }
   }
@@ -243,20 +280,23 @@ export function processImage(P, rgba, nx, ny, progress = () => {}) {
   progress(0.5, '백라이트 시뮬레이션');
 
   // ---------- 5. simulate transmission ----------
-  const base = aW.map((a) => Math.exp(a * P.wMin));
+  // normalized so that the thinnest possible stack (base + minimum relief, no color) is 1
+  const base = aW.map((a) => Math.exp(a * (zb + P.wMin)));
   const T = [new Float32Array(NN), new Float32Array(NN), new Float32Array(NN)];
   const vol = [0, 0, 0, 0];
   const layerCount = [0, 0, 0, 0];
   for (let g = 0; g < NN; g++) {
     let o0 = 0, o1 = 0, o2 = 0;
     for (let b = 0; b < 4; b++) {
-      const t = zLv[top[b][g]] - zLv[bot[b][g]];
-      if (t <= 0) continue;
-      vol[b] += t;
-      o0 += alpha[b][0] * t;
-      o1 += alpha[b][1] * t;
-      o2 += alpha[b][2] * t;
-      if (top[b][g] > layerCount[b]) layerCount[b] = top[b][g];
+      for (const iv of L[b]) {
+        const t = zLv[iv.top[g]] - zLv[iv.bot[g]];
+        if (t <= 0) continue;
+        vol[b] += t;
+        o0 += alpha[b][0] * t;
+        o1 += alpha[b][1] * t;
+        o2 += alpha[b][2] * t;
+        if (iv.top[g] > layerCount[b]) layerCount[b] = iv.top[g];
+      }
     }
     T[0][g] = Math.exp(-o0) * base[0];
     T[1][g] = Math.exp(-o1) * base[1];
@@ -285,7 +325,7 @@ export function processImage(P, rgba, nx, ny, progress = () => {}) {
   return {
     nx, ny, NX, NY, bp, pitch,
     zLv,
-    bodies: [0, 1, 2, 3].map((b) => ({ bot: bot[b], top: top[b] })),
+    bodies: L, // bodies[b] = [{ bot, top }, ...] interval layers per pixel
     trans,
     orig,
     stats: {

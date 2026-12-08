@@ -29,7 +29,7 @@ async function handleProcess({ id, params, rgba, nx, ny }) {
   const meshes = [];
   for (let b = 0; b < 4; b++) {
     progress(0.55 + b * 0.1, `${BODY_NAMES[b]} 메쉬 생성 중`);
-    meshes.push(meshBody(res.bodies[b].bot, res.bodies[b].top, res.NX, res.NY, res.pitch, res.zLv));
+    meshes.push(meshBody(res.bodies[b], res.NX, res.NY, res.pitch, res.zLv));
   }
   last = { res, meshes, params };
   progress(0.97, '미리보기 준비');
@@ -91,7 +91,7 @@ async function handleExport({ id, format, colors, baseName }) {
     progress(0.1, 'STEP용 면 구성 중');
     const r = last.res;
     const sparts = parts.map((p) => {
-      const m = meshBody(r.bodies[p.b].bot, r.bodies[p.b].top, r.NX, r.NY, r.pitch, r.zLv, { polys: true, uvs: false, nudge: false });
+      const m = meshBody(r.bodies[p.b], r.NX, r.NY, r.pitch, r.zLv, { polys: true, uvs: false, nudge: false });
       return { ...p, mesh: m };
     });
     progress(0.4, 'STEP 작성 중');
@@ -118,7 +118,8 @@ function readme(last, parts, s) {
     `Layer height: ${P.layer} mm (first layer ${P.firstLayer} mm), ${s.layers} layers`,
     `Nozzle      : ${P.nozzle} mm, pixel ${P.pixel} mm`,
     '',
-    'Print flat face (z = 0) down on the bed: that face is the viewing side.',
+    'Print the flat face (z = 0) down on the bed: it is the light side. The relief on top',
+    'is the viewing side; the color layers are wrapped in white on both sides.',
     'Use 100% infill and enough walls so the slicer fills every column solid.',
   ];
   return lines.join('\n');

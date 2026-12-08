@@ -1,13 +1,14 @@
 // Column mesher.
 //
-// A body is a set of pixel columns: pixel (i, j) occupies [zLv[bot], zLv[top]].
+// A body is a set of pixel columns: pixel (i, j) occupies one or more disjoint level
+// intervals [bot, top] (the white body has a base under the colors and a relief above).
 // The surface is built from per-pixel top/bottom quads and vertical walls where the
 // neighbouring column does not cover the same z range. Every wall is triangulated as
 // a "zipper" through all z break points that exist on its two vertical edges, so no
 // T-junctions are created and the result is watertight.
 //
-// Model frame (mm): z = 0 is the flat front face (print bed side), +z goes to the back.
-// The image is mirrored in x/y so that it reads correctly when looked at from the front.
+// Model frame (mm): z = 0 is the flat light side on the print bed; the relief on top (+z)
+// is the viewing side, so the image reads correctly when looked at from above.
 
 class GrowF32 {
   constructor(n = 1 << 16) { this.a = new Float32Array(n); this.n = 0; }
@@ -56,36 +57,53 @@ class VertexMap {
 }
 
 /**
+ * @param {{bot: Uint16Array, top: Uint16Array}[]} layers  interval layers; per pixel the
+ *        non-empty intervals must be disjoint and must not touch
  * @returns {{positions: Float32Array, uvs: Float32Array, indices: Uint32Array,
  *            polys?: {start: Uint32Array, idx: Uint32Array}}}
  */
-export function meshBody(bot, top, NX, NY, pitch, zLv, { polys = false, uvs = true, nudge = true } = {}) {
+export function meshBody(layers, NX, NY, pitch, zLv, { polys = false, uvs = true, nudge = true } = {}) {
   const KL = zLv.length;
   const CW = NX + 1;
+  const NL = layers.length;
   const pos = new GrowF32();
   const uv = uvs ? new GrowF32() : null;
   const idx = new GrowU32();
   const pStart = polys ? new GrowU32() : null;
   const pIdx = polys ? new GrowU32() : null;
   const vmap = new VertexMap(1 << 16);
+  const NUDGE = nudge ? 0.001 : 0; // mm (STEP keeps exact topology, so no nudge there)
 
-  const occ = (i, j) => i >= 0 && j >= 0 && i < NX && j < NY && top[j * NX + i] > bot[j * NX + i];
-
+  // sorted non-empty intervals of pixel (i, j) → b[], t[]; returns the count
+  function ivs(i, j, b, t) {
+    if (i < 0 || j < 0 || i >= NX || j >= NY) return 0;
+    const g = j * NX + i;
+    let n = 0;
+    for (let l = 0; l < NL; l++) {
+      const lb = layers[l].bot[g], lt = layers[l].top[g];
+      if (lt <= lb) continue;
+      let p = n++;
+      while (p > 0 && b[p - 1] > lb) { b[p] = b[p - 1]; t[p] = t[p - 1]; p--; }
+      b[p] = lb; t[p] = lt;
+    }
+    return n;
+  }
   // Pixels around a corner that only touch along a line or a point are different solids
   // locally; give each local component its own vertex so every edge stays 2-manifold.
   // q = index of a pixel around corner (ci, cj): 0 = (ci-1,cj-1), 1 = (ci,cj-1), 2 = (ci-1,cj), 3 = (ci,cj)
   const cb = new Int32Array(4), ct = new Int32Array(4), cin = new Uint8Array(4), par = new Int32Array(4);
+  const sb = new Int32Array(NL), st = new Int32Array(NL);
   const find = (x) => { while (par[x] !== x) x = par[x] = par[par[x]]; return x; };
   const PAIRS = [0, 1, 0, 2, 1, 3, 2, 3];
+  let offX = 0, offY = 0;
   function component(ci, cj, k, q) {
     for (let n = 0; n < 4; n++) {
-      const i = ci - 1 + (n & 1), j = cj - 1 + (n >> 1);
       par[n] = n;
-      if (occ(i, j)) {
-        const g = j * NX + i;
-        cb[n] = bot[g]; ct[n] = top[g];
-        cin[n] = cb[n] <= k && k <= ct[n] ? 1 : 0;
-      } else cin[n] = 0;
+      cin[n] = 0;
+      const c = ivs(ci - 1 + (n & 1), cj - 1 + (n >> 1), sb, st);
+      for (let m = 0; m < c; m++) {
+        if (sb[m] <= k && k <= st[m]) { cb[n] = sb[m]; ct[n] = st[m]; cin[n] = 1; break; }
+      }
     }
     for (let p = 0; p < 8; p += 2) {
       const a = PAIRS[p], b = PAIRS[p + 1];
@@ -106,12 +124,10 @@ export function meshBody(bot, top, NX, NY, pitch, zLv, { polys = false, uvs = tr
     }
     if (other && cnt) {
       const l = Math.hypot(sx, sy);
-      if (l > 1e-9) { offX = (-sx / l) * NUDGE; offY = (-sy / l) * NUDGE; } // grid +i/+j is world −x/−y
+      if (l > 1e-9) { offX = (sx / l) * NUDGE; offY = (-sy / l) * NUDGE; } // grid +i = world +x, +j = world −y
     }
     return r;
   }
-  let offX = 0, offY = 0;
-  const NUDGE = nudge ? 0.001 : 0; // mm (STEP keeps exact topology, so no nudge there)
 
   // vertex at corner (ci, cj), level k, belonging to a face of pixel (pi, pj)
   function vert(ci, cj, k, pi, pj) {
@@ -120,7 +136,7 @@ export function meshBody(bot, top, NX, NY, pitch, zLv, { polys = false, uvs = tr
     let v = vmap.get(key);
     if (v !== -1) return v;
     v = pos.n / 3;
-    pos.push((NX - ci) * pitch + offX);
+    pos.push(ci * pitch + offX);
     pos.push((NY - cj) * pitch + offY);
     pos.push(zLv[k]);
     if (uv) { uv.push(ci / NX); uv.push(cj / NY); }
@@ -128,7 +144,6 @@ export function meshBody(bot, top, NX, NY, pitch, zLv, { polys = false, uvs = tr
     return v;
   }
 
-  const P = pos; // alias for readability in orientation tests
   function tri(a, b, c, nx, ny, nz) {
     const A = pos.a;
     const ax = A[a * 3], ay = A[a * 3 + 1], az = A[a * 3 + 2];
@@ -142,7 +157,7 @@ export function meshBody(bot, top, NX, NY, pitch, zLv, { polys = false, uvs = tr
   // polygon given in some order; reversed if its Newell normal disagrees with n
   function poly(list, nx, ny, nz) {
     if (!polys) return;
-    const A = P.a;
+    const A = pos.a;
     let sx = 0, sy = 0, sz = 0;
     for (let i = 0; i < list.length; i++) {
       const p = list[i] * 3, q = list[(i + 1) % list.length] * 3;
@@ -164,19 +179,17 @@ export function meshBody(bot, top, NX, NY, pitch, zLv, { polys = false, uvs = tr
   }
 
   // z break points on the vertical line through corner (ci, cj), strictly inside (k0, k1)
-  const scratch = new Int32Array(8);
+  const scratch = new Int32Array(8 * NL);
+  const bb = new Int32Array(NL), bt = new Int32Array(NL);
   function breaks(ci, cj, k0, k1, out) {
     let n = 0;
-    for (let dj = -1; dj <= 0; dj++) {
-      for (let di = -1; di <= 0; di++) {
-        const i = ci + di, j = cj + dj;
-        if (!occ(i, j)) continue;
-        const b = bot[j * NX + i], t = top[j * NX + i];
-        if (b > k0 && b < k1) scratch[n++] = b;
-        if (t > k0 && t < k1) scratch[n++] = t;
+    for (let q = 0; q < 4; q++) {
+      const c = ivs(ci - 1 + (q & 1), cj - 1 + (q >> 1), bb, bt);
+      for (let m = 0; m < c; m++) {
+        if (bb[m] > k0 && bb[m] < k1) scratch[n++] = bb[m];
+        if (bt[m] > k0 && bt[m] < k1) scratch[n++] = bt[m];
       }
     }
-    // insertion sort (n ≤ 8)
     for (let a = 1; a < n; a++) {
       const v = scratch[a];
       let b = a - 1;
@@ -213,37 +226,42 @@ export function meshBody(bot, top, NX, NY, pitch, zLv, { polys = false, uvs = tr
     }
   }
 
-  // exposed parts of interval [a0,a1] not covered by [b0,b1] (b empty if b0 >= b1)
-  function exposed(a0, a1, b0, b1, cb) {
-    if (a1 <= a0) return;
-    if (b1 <= b0) { cb(a0, a1); return; }
-    const lo = Math.min(a1, b0);
-    if (lo > a0) cb(a0, lo);
-    const hi = Math.max(a0, b1);
-    if (a1 > hi) cb(hi, a1);
+  // parts of A's intervals not covered by B's intervals (both sorted, disjoint)
+  function exposed(ab, at, na, xb, xt, nb, cb2) {
+    for (let m = 0; m < na; m++) {
+      let lo = ab[m];
+      const hi = at[m];
+      for (let r = 0; r < nb && lo < hi; r++) {
+        if (xt[r] <= lo || xb[r] >= hi) continue;
+        if (xb[r] > lo) cb2(lo, xb[r]);
+        lo = Math.max(lo, xt[r]);
+      }
+      if (lo < hi) cb2(lo, hi);
+    }
   }
+
+  const Ab = new Int32Array(NL), At = new Int32Array(NL), Bb = new Int32Array(NL), Bt = new Int32Array(NL);
 
   // top / bottom faces
   for (let j = 0; j < NY; j++) {
     for (let i = 0; i < NX; i++) {
-      const g = j * NX + i;
-      if (top[g] <= bot[g]) continue;
-      quad(i, j, top[g], true);
-      quad(i, j, bot[g], false);
+      const c = ivs(i, j, Ab, At);
+      for (let m = 0; m < c; m++) {
+        quad(i, j, At[m], true);
+        quad(i, j, Ab[m], false);
+      }
     }
   }
 
   // walls between horizontally adjacent pixels: edge at corner column ci, rows j..j+1
-  // grid +i direction is world −x
+  // grid +i direction is world +x
   for (let j = 0; j < NY; j++) {
     for (let ci = 0; ci <= NX; ci++) {
       const iA = ci - 1, iB = ci;
-      const oA = occ(iA, j), oB = occ(iB, j);
-      if (!oA && !oB) continue;
-      const a0 = oA ? bot[j * NX + iA] : 0, a1 = oA ? top[j * NX + iA] : 0;
-      const b0 = oB ? bot[j * NX + iB] : 0, b1 = oB ? top[j * NX + iB] : 0;
-      exposed(a0, a1, b0, b1, (k0, k1) => wall(iA, j, ci, j, ci, j + 1, k0, k1, -1, 0));
-      exposed(b0, b1, a0, a1, (k0, k1) => wall(iB, j, ci, j, ci, j + 1, k0, k1, 1, 0));
+      const na = ivs(iA, j, Ab, At), nb = ivs(iB, j, Bb, Bt);
+      if (!na && !nb) continue;
+      exposed(Ab, At, na, Bb, Bt, nb, (k0, k1) => wall(iA, j, ci, j, ci, j + 1, k0, k1, 1, 0));
+      exposed(Bb, Bt, nb, Ab, At, na, (k0, k1) => wall(iB, j, ci, j, ci, j + 1, k0, k1, -1, 0));
     }
   }
   // walls between vertically adjacent pixels: edge at corner row cj, cols i..i+1
@@ -251,12 +269,10 @@ export function meshBody(bot, top, NX, NY, pitch, zLv, { polys = false, uvs = tr
   for (let cj = 0; cj <= NY; cj++) {
     for (let i = 0; i < NX; i++) {
       const jA = cj - 1, jB = cj;
-      const oA = occ(i, jA), oB = occ(i, jB);
-      if (!oA && !oB) continue;
-      const a0 = oA ? bot[jA * NX + i] : 0, a1 = oA ? top[jA * NX + i] : 0;
-      const b0 = oB ? bot[jB * NX + i] : 0, b1 = oB ? top[jB * NX + i] : 0;
-      exposed(a0, a1, b0, b1, (k0, k1) => wall(i, jA, i, cj, i + 1, cj, k0, k1, 0, -1));
-      exposed(b0, b1, a0, a1, (k0, k1) => wall(i, jB, i, cj, i + 1, cj, k0, k1, 0, 1));
+      const na = ivs(i, jA, Ab, At), nb = ivs(i, jB, Bb, Bt);
+      if (!na && !nb) continue;
+      exposed(Ab, At, na, Bb, Bt, nb, (k0, k1) => wall(i, jA, i, cj, i + 1, cj, k0, k1, 0, -1));
+      exposed(Bb, Bt, nb, Ab, At, na, (k0, k1) => wall(i, jB, i, cj, i + 1, cj, k0, k1, 0, 1));
     }
   }
 

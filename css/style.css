@@ -383,7 +383,8 @@ input[type='range']:disabled { opacity: 0.4; cursor: not-allowed; }
 .ld--w { height: 86px; background: linear-gradient(180deg, var(--white), rgba(var(--accent-rgb), 0.75)); align-items: flex-start; padding-top: 10px; clip-path: polygon(0 18%, 8% 4%, 18% 22%, 30% 0, 44% 26%, 58% 8%, 70% 30%, 84% 6%, 100% 20%, 100% 100%, 0 100%); }
 .ld--y { height: 20px; background: var(--yellow); }
 .ld--m { height: 16px; background: var(--magenta); color: var(--text); }
-.ld--c { height: 26px; background: var(--cyan); }
+.ld--c { height: 18px; background: var(--cyan); }
+.ld--base { height: 26px; background: var(--white); }
 
 .guide__list { margin: 0; padding: 0; list-style: none; counter-reset: g; display: grid; gap: 12px; }
 .guide__list li { counter-increment: g; position: relative; padding: 18px 20px 18px 64px; background: var(--surface); border: 1px solid var(--border); border-radius: 14px; color: var(--text-secondary); transition: border-color 0.25s; }

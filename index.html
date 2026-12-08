@@ -71,7 +71,7 @@
           <span class="rise">사진 한 장.</span>
         </h1>
         <p class="hero__lead rise">
-          흑백 리소페인은 두께로 밝기만 만듭니다. CMYWlitho는 얇은 시안·마젠타·옐로 필터층과 화이트 리소페인을 겹쳐,
+          흑백 리소페인은 두께로 밝기만 만듭니다. CMYWlitho는 얇은 시안·마젠타·옐로 필터층을 화이트 사이에 끼워 넣어,
           뒤에서 비춘 빛이 원본 색으로 보이도록 레이어 단위로 계산합니다.
         </p>
         <div class="hero__cta rise">
@@ -142,11 +142,11 @@
               <div class="busy__bar"><i id="busy-fill"></i></div>
               <span id="busy-label">처리 중</span>
             </div>
-            <p class="viewer__hint">드래그 회전 · 휠 확대 · 우클릭 이동 · 앞면(z=0)이 보는 면</p>
+            <p class="viewer__hint">드래그 회전 · 휠 확대 · 우클릭 이동 · 위쪽 부조면이 보는 면 · 평평한 바닥이 빛 쪽</p>
           </div>
           <div class="viewer-controls">
             <label class="vc">
-              <span>분해 <output id="o-explode">0</output></span>
+              <span>나란히 펼치기 <output id="o-explode">0</output></span>
               <input type="range" id="explode" min="0" max="1" step="0.01" value="0" />
             </label>
             <label class="vc">
@@ -225,12 +225,13 @@
             <span class="card__no">04</span>
             <h3>적층 구조</h3>
             <div class="layer-diagram" aria-hidden="true">
-              <span class="ld ld--w">W · 화이트 리소페인 (뒷면, 빛 쪽)</span>
+              <span class="ld ld--w">W · 화이트 부조 (보는 쪽)</span>
               <span class="ld ld--y">Y</span>
               <span class="ld ld--m">M</span>
-              <span class="ld ld--c">C · 앞면 (베드, z = 0)</span>
+              <span class="ld ld--c">C</span>
+              <span class="ld ld--base">W · 평평한 바닥 (빛 쪽, 베드)</span>
             </div>
-            <p>앞면은 평평하게 베드에 닿고, 색층 위에 화이트가 얹혀 뒤쪽으로 부조를 이룹니다. 네 바디는 같은 좌표계를 공유해 슬라이서에서 그대로 겹칩니다.</p>
+            <p>빛이 들어오는 쪽은 평평한 화이트 바닥으로 베드에 닿고, 색층은 그 위에 놓인 뒤 다시 화이트 부조로 덮입니다. 색층이 화이트로 감싸여 있어 불을 끄면 흰 판으로, 켜면 컬러 사진으로 보입니다. 네 바디는 같은 좌표계를 공유해 슬라이서에서 그대로 겹칩니다.</p>
           </article>
           <article class="card card-spot reveal bento__e">
             <span class="card__no">05</span>
@@ -248,7 +249,7 @@
         <h2 id="guide-title" class="h2 mask">프린트 전에 확인하세요</h2>
         <ol class="guide__list">
           <li class="reveal"><strong>멀티 머티리얼 필요.</strong> 한 레이어 안에 여러 색이 섞이므로 AMS·MMU·툴체인저 같은 4색 장비가 필요합니다. 단순 필라멘트 교체(M600)로는 출력할 수 없습니다.</li>
-          <li class="reveal"><strong>앞면을 베드에.</strong> 모델의 z = 0 평면이 보는 면입니다. 3MF·STL은 이미 그 방향으로 놓여 있으니 회전하지 마세요.</li>
+          <li class="reveal"><strong>평평한 면을 베드에.</strong> 모델의 z = 0 평면이 빛 쪽이고, 위쪽 부조면이 보는 면입니다. 3MF·STL은 이미 그 방향으로 놓여 있으니 회전하지 마세요. 빛 쪽이 평평해서 라이트 패널에 바로 붙일 수 있습니다.</li>
           <li class="reveal"><strong>내부 채움 100%.</strong> 리소페인은 두께가 곧 밝기입니다. 채움 100%, 벽 2–3개 이상, 다림질은 끄는 것을 권장합니다.</li>
           <li class="reveal"><strong>레이어 높이 일치.</strong> 슬라이서의 첫 레이어·레이어 높이를 이 페이지 값과 똑같이 맞추세요. 색층은 레이어 단위로 계산되어 있습니다.</li>
           <li class="reveal"><strong>필라멘트 보정.</strong> 같은 시안이라도 제조사마다 투과율이 다릅니다. 작은 시험편을 뽑아 백라이트로 비춰 보고 산란 감쇠·흡수 강도를 조절하세요.</li>

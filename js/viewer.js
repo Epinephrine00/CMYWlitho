@@ -30,7 +30,7 @@ export class Viewer {
     this.controls.addEventListener('change', () => this.requestRender());
 
     this.key = new THREE.DirectionalLight(0xffffff, 1.1);
-    this.key.position.set(-1, 1.2, -1.5);
+    this.key.position.set(-1.6, 1.1, 0.9); // grazing light from the viewing side shows the relief
     this.scene.add(this.key);
 
     this.root = new THREE.Group();
@@ -142,9 +142,9 @@ export class Viewer {
     this.size = { w, h, t };
     this.zMax = t;
     this.panel.scale.set(w * 1.18, h * 1.18, 1);
-    this.panel.position.set(w / 2, h / 2, t + Math.max(w, h) * 0.12);
+    this.panel.position.set(w / 2, h / 2, -Math.max(w, h) * 0.12); // light under the flat side
     this.glow.scale.set(w * 2.2, h * 2.2, 1);
-    this.glow.position.set(w / 2, h / 2, t + Math.max(w, h) * 0.125);
+    this.glow.position.set(w / 2, h / 2, -Math.max(w, h) * 0.125);
     this.controls.target.set(w / 2, h / 2, t / 2);
     if (first || sizeChanged) this.resetCamera();
     this.applyExplode();
@@ -156,8 +156,8 @@ export class Viewer {
     const r = Math.hypot(w, h) * 0.5;
     const d = r / Math.tan((this.camera.fov * Math.PI) / 360) * 1.25;
     this.controls.target.set(w / 2, h / 2, t / 2);
-    // look at the front face (z = 0), slightly from the side
-    this.camera.position.set(w / 2 + d * 0.28, h / 2 + d * 0.18, -d * 0.94);
+    // look at the viewing side (relief, +z), slightly from the side
+    this.camera.position.set(w / 2 + d * 0.28, h / 2 - d * 0.18, t + d * 0.94);
     this.camera.near = d / 100;
     this.camera.far = d * 20;
     this.camera.updateProjectionMatrix();
@@ -205,9 +205,10 @@ export class Viewer {
     this.applyExplode();
   }
 
+  // explode lays the four bodies out side by side so each can be inspected
   applyExplode() {
-    const gap = this.explode * Math.max(2, this.size.t * 1.2);
-    this.meshes.forEach((m, i) => (m.position.z = i * gap));
+    const step = this.size.w * 1.08 * this.explode;
+    this.meshes.forEach((m, i) => (m.position.x = (i - 1.5) * step));
     this.requestRender();
   }
 
