@@ -1,6 +1,6 @@
 import { Viewer } from './viewer.js';
 import { kelvinToRgb, BODY_NAMES } from './core/color.js';
-import { ORDERS } from './core/pipeline.js';
+import { ORDERS, thicknessPlan } from './core/pipeline.js';
 
 // ------------------------------------------------------------------ parameters
 const FIL_DEFAULTS = {
@@ -19,7 +19,6 @@ const SCHEMA = [
       { key: 'lockAspect', label: '이미지 비율 유지', type: 'toggle', def: true, hint: '끄면 가로×세로에 맞게 이미지를 잘라 채웁니다.' },
       { key: 'pixel', label: '픽셀 크기 (XY 해상도)', unit: 'mm', min: 0.1, max: 1.5, step: 0.01, def: 0.25 },
       { key: 'border', label: '테두리 폭', unit: 'mm', min: 0, max: 20, step: 0.5, def: 3 },
-      { key: 'frameT', label: '테두리 두께', unit: 'mm', min: 0, max: 10, step: 0.1, def: 0, hint: '0이면 가장 두꺼운 픽셀과 같게.' },
     ],
   },
   {
@@ -33,8 +32,10 @@ const SCHEMA = [
     ],
   },
   {
-    id: 'thick', title: '두께', tag: 'W · CMY',
+    id: 'thick', title: '두께', tag: 'W · CMY', open: true,
     fields: [
+      { key: 'total', label: '최대 두께 (= 테두리 두께)', unit: 'mm', min: 1, max: 10, step: 0.1, def: 4, hint: '테두리가 이 두께가 되고, 어떤 픽셀도 이보다 두꺼워지지 않습니다.' },
+      { key: 'autoThick', label: '세부 두께 자동', type: 'toggle', def: true, hint: '켜면 아래 값을 최대 두께에 맞춰 알아서 나눕니다. 끄면 직접 지정합니다.' },
       { key: 'wBase', label: '빛 쪽 화이트 (평평한 바닥)', unit: 'mm', min: 0, max: 2, step: 0.05, def: 0.4, hint: '베드에 닿는 평평한 면. 빛을 고르게 퍼뜨립니다.' },
       { key: 'wMin', label: '보는 쪽 화이트 최소', unit: 'mm', min: 0.1, max: 3, step: 0.05, def: 0.4, hint: '색층을 덮는 최소 두께. 불을 끄면 흰색으로 보입니다.' },
       { key: 'wMax', label: '보는 쪽 화이트 최대', unit: 'mm', min: 0.5, max: 8, step: 0.05, def: 2.4 },
@@ -73,6 +74,7 @@ function loadParams() {
     if (s && typeof s === 'object') {
       const out = { ...structuredClone(DEFAULTS), ...s };
       out.fil = { ...structuredClone(FIL_DEFAULTS), ...(s.fil || {}) };
+      delete out.frameT;
       return out;
     }
   } catch {}
@@ -122,6 +124,7 @@ function buildParams() {
     host.append(det);
   });
   syncAspect();
+  syncThick();
 }
 
 function buildField(f) {
@@ -190,9 +193,28 @@ function buildFilaments(body) {
   });
 }
 
+const THICK_KEYS = ['wBase', 'wMin', 'wMax', 'cMax'];
+function syncThick(changed) {
+  const plan = thicknessPlan(P);
+  if (changed === 'autoThick' && !P.autoThick) {
+    // switching to manual starts from what auto was using
+    const prev = thicknessPlan({ ...P, autoThick: true });
+    THICK_KEYS.forEach((k) => (P[k] = prev[k]));
+  }
+  THICK_KEYS.forEach((k) => {
+    const c = controls[k];
+    if (!c) return;
+    const v = P.autoThick ? plan[k] : P[k];
+    c.input.disabled = c.range.disabled = !!P.autoThick;
+    c.input.value = fmt(v, c.d);
+    c.range.value = v;
+  });
+}
+
 function set(key, value) {
   P[key] = value;
   if (key === 'width' || key === 'height' || key === 'lockAspect') syncAspect(key);
+  if (key === 'total' || key === 'autoThick' || key === 'layer' || key === 'firstLayer') syncThick(key);
   saveParams();
   schedule();
 }
@@ -492,8 +514,10 @@ function updateWarnings(grid) {
   if (P.pixel < P.nozzle / 2) w.push(`픽셀(${P.pixel} mm)이 노즐 지름의 절반보다 작습니다. 프린터가 표현하지 못하는 디테일이 생깁니다.`);
   if (P.layer > P.nozzle * 0.8) w.push(`레이어 높이(${P.layer})가 노즐 지름의 80%를 넘습니다.`);
   if (P.firstLayer > P.nozzle * 0.8) w.push(`첫 레이어(${P.firstLayer})가 노즐 지름의 80%를 넘습니다.`);
-  if (P.wMax <= P.wMin) w.push('보는 쪽 화이트 최대 두께가 최소 두께보다 커야 명암이 생깁니다.');
-  if (P.cMax > 0 && P.cMax < P.layer) w.push('색층 최대 두께가 레이어 높이보다 얇아 색이 거의 표현되지 않습니다.');
+  const tp = thicknessPlan(P);
+  if (tp.budget < 3 * P.layer) w.push(`최대 두께(${fmt(tp.total, 1)} mm)가 바닥 + 최소 화이트에 비해 너무 얇아 명암과 색을 표현할 여유가 거의 없습니다.`);
+  else if (!P.autoThick && tp.wMax <= tp.wMin) w.push('보는 쪽 화이트 최대 두께가 최소 두께보다 커야 명암이 생깁니다.');
+  if (tp.cMax > 0 && tp.cMax < P.layer) w.push('색층 최대 두께가 레이어 높이보다 얇아 색이 거의 표현되지 않습니다.');
   $('#warns').replaceChildren(...w.map((t) => h('li', {}, svgIcon('i-alert'), h('span', {}, t))));
 }
 const svgIcon = (id) => {

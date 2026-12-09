@@ -14,6 +14,31 @@ import { srgbToLinear, linearToSrgb, filamentAlpha } from './color.js';
 export const ORDERS = ['CMY', 'CYM', 'MCY', 'MYC', 'YCM', 'YMC'];
 const LETTER_TO_BODY = { C: 0, M: 1, Y: 2 };
 
+// Thickness plan. `total` is the hard maximum (and the frame thickness). In auto mode the
+// base, the minimum relief and the per-color maximum are derived from it; the solver then
+// keeps every pixel's stack within the budget left after base + minimum relief.
+export function thicknessPlan(P) {
+  const T = Math.max(0.2, +P.total || 4);
+  const layer = Math.max(1e-3, P.layer);
+  const first = Math.max(1e-3, P.firstLayer);
+  let wBase, wMin, wMax, cMax;
+  if (P.autoThick !== false) {
+    const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+    wBase = clamp(0.1 * T, first, 0.8);
+    wMin = clamp(0.1 * T, Math.max(0.3, 2 * layer), 0.8);
+    const B = Math.max(0, T - wBase - wMin - layer);
+    cMax = Math.min(1, 0.3 * B);
+    wMax = wMin + B;
+    const r = (v) => Math.round(v * 100) / 100;
+    wBase = r(wBase); wMin = r(wMin); wMax = r(wMax); cMax = r(cMax);
+  } else {
+    ({ wBase, wMin, wMax, cMax } = P);
+  }
+  // one layer of margin so that rounding to the layer grid stays under the maximum
+  const budget = Math.max(0, T - wBase - wMin - layer);
+  return { total: T, wBase, wMin, wMax, cMax, budget };
+}
+
 export function makeLevels(firstLayer, layer) {
   const h1 = Math.max(1e-3, firstLayer);
   const h = Math.max(1e-3, layer);
@@ -103,8 +128,10 @@ export function processImage(P, rgba, nx, ny, progress = () => {}) {
   // ---------- 2. solve ----------
   const alpha = [filamentAlpha(P.fil.c), filamentAlpha(P.fil.m), filamentAlpha(P.fil.y), filamentAlpha(P.fil.w)];
   const aW = alpha[3];
-  const W = Math.max(0, P.wMax - P.wMin);
-  const cMax = Math.max(0, P.cMax);
+  const TP = thicknessPlan(P);
+  const B = TP.budget;
+  const W = Math.min(B, Math.max(0, TP.wMax - TP.wMin));
+  const cMax = Math.min(B, Math.max(0, TP.cMax));
   // variable order: 0 = extra white, 1 = C, 2 = M, 3 = Y
   const A = [0, 1, 2].map((ch) => [aW[ch], alpha[0][ch], alpha[1][ch], alpha[2][ch]]);
   const colsq = [0, 1, 2, 3].map((f) => A[0][f] ** 2 + A[1][f] ** 2 + A[2][f] ** 2 || 1);
@@ -118,30 +145,76 @@ export function processImage(P, rgba, nx, ny, progress = () => {}) {
   const D = [0, 0, 0];
   const r = [0, 0, 0];
   const d = [0, 0, 0, 0];
+  // spread[a][b]: the most extra density channel a can get over channel b from the color layers
+  const spread = [0, 1, 2].map((a) => [0, 1, 2].map((b) => {
+    let t = 0;
+    for (let f = 1; f < 4; f++) t += Math.max(0, A[a][f] - A[b][f]) * maxd[f];
+    return t;
+  }));
+  const lip = colsq[0] + colsq[1] + colsq[2] + colsq[3]; // ≥ largest eigenvalue of AᵀA
+  const y = [0, 0, 0, 0], x = [0, 0, 0, 0], xp = [0, 0, 0, 0], rr = [0, 0, 0];
+  // projection onto {0 ≤ x_f ≤ maxd_f, Σx ≤ B}
+  const project = (src, dst) => {
+    let s = 0;
+    for (let f = 0; f < 4; f++) { dst[f] = src[f] < 0 ? 0 : src[f] > maxd[f] ? maxd[f] : src[f]; s += dst[f]; }
+    if (s <= B) return;
+    let lo = 0, hi = Math.max(src[0], src[1], src[2], src[3]);
+    for (let it = 0; it < 30; it++) {
+      const tau = (lo + hi) / 2;
+      let t = 0;
+      for (let f = 0; f < 4; f++) { const v = src[f] - tau; t += v < 0 ? 0 : v > maxd[f] ? maxd[f] : v; }
+      if (t > B) lo = tau; else hi = tau;
+    }
+    for (let f = 0; f < 4; f++) { const v = src[f] - hi; dst[f] = v < 0 ? 0 : v > maxd[f] ? maxd[f] : v; }
+  };
   for (let i = 0; i < N; i++) {
     for (let ch = 0; ch < 3; ch++) D[ch] = -Math.log(tmin + (1 - tmin) * lin[i * 3 + ch]);
+    // gamut map in density space: a channel can only be darker than the lightest channel by
+    // what the color layers can filter. Asking for more would just pile on white and darken
+    // the whole pixel (saturated colors turning muddy).
+    const lo = D[0] <= D[1] ? (D[0] <= D[2] ? 0 : 2) : D[1] <= D[2] ? 1 : 2;
+    for (let ch = 0; ch < 3; ch++) if (ch !== lo) D[ch] = Math.min(D[ch], D[lo] + spread[ch][lo]);
     // gray component first: white carries what all channels share
     let w0 = Infinity;
     for (let ch = 0; ch < 3; ch++) w0 = Math.min(w0, D[ch] / Math.max(1e-6, aW[ch]));
     d[0] = Math.min(W, Math.max(0, w0));
     d[1] = d[2] = d[3] = 0;
     for (let ch = 0; ch < 3; ch++) r[ch] = A[ch][0] * d[0] - D[ch];
+    let sum = d[0];
     for (let it = 0; it < 12; it++) {
       let moved = 0;
       for (let f = 0; f < 4; f++) {
         const g = A[0][f] * r[0] + A[1][f] * r[1] + A[2][f] * r[2] + (f > 0 ? lam * 0.5 : 0);
+        const hiF = Math.min(maxd[f], B - (sum - d[f]));
         let nd = d[f] - g / colsq[f];
-        nd = nd < 0 ? 0 : nd > maxd[f] ? maxd[f] : nd;
+        nd = nd < 0 ? 0 : nd > hiF ? hiF : nd;
         const delta = nd - d[f];
         if (delta !== 0) {
           r[0] += A[0][f] * delta;
           r[1] += A[1][f] * delta;
           r[2] += A[2][f] * delta;
           d[f] = nd;
+          sum += delta;
           moved += Math.abs(delta);
         }
       }
       if (moved < 1e-5) break;
+    }
+    if (sum > B - 1e-4) {
+      // the thickness budget is binding: coordinate steps cannot trade white for color,
+      // so finish with accelerated projected gradient (FISTA) on the full constraint set
+      for (let f = 0; f < 4; f++) { x[f] = y[f] = d[f]; }
+      let tk = 1;
+      for (let it = 0; it < 60; it++) {
+        for (let ch = 0; ch < 3; ch++) rr[ch] = A[ch][0] * y[0] + A[ch][1] * y[1] + A[ch][2] * y[2] + A[ch][3] * y[3] - D[ch];
+        for (let f = 0; f < 4; f++) xp[f] = y[f] - (A[0][f] * rr[0] + A[1][f] * rr[1] + A[2][f] * rr[2] + (f > 0 ? lam * 0.5 : 0)) / lip;
+        project(xp, xp);
+        const tn = (1 + Math.sqrt(1 + 4 * tk * tk)) / 2;
+        const mom = (tk - 1) / tn;
+        for (let f = 0; f < 4; f++) { y[f] = xp[f] + mom * (xp[f] - x[f]); x[f] = xp[f]; }
+        tk = tn;
+      }
+      for (let f = 0; f < 4; f++) d[f] = x[f];
     }
     solW[i] = d[0];
     solC[0][i] = d[1];
@@ -166,7 +239,8 @@ export function processImage(P, rgba, nx, ny, progress = () => {}) {
   const L = [[mk()], [mk()], [mk()], [mk(), mk()]];
 
   // light-side white base: constant, snapped to the layer grid
-  const kb = Math.max(0, Math.round(lv.u(Math.max(0, P.wBase || 0))));
+  const kb = Math.max(0, Math.round(lv.u(Math.max(0, TP.wBase || 0))));
+  const kT = Math.max(kb + 1, Math.round(lv.u(TP.total)));
   const zb = lv.z(kb);
 
   // continuous cumulative interfaces (from the bed) in "level units"
@@ -208,7 +282,7 @@ export function processImage(P, rgba, nx, ny, progress = () => {}) {
   }
 
   let maxTop = 0;
-  const minWhite = P.wMin - 1e-6;
+  const minWhite = TP.wMin - 1e-6;
   const W0 = L[3][0], W1 = L[3][1];
   for (let y = 0; y < ny; y++) {
     for (let x = 0; x < nx; x++) {
@@ -216,8 +290,9 @@ export function processImage(P, rgba, nx, ny, progress = () => {}) {
       const k1 = K[0][i];
       const k2 = Math.max(k1, K[1][i]);
       const k3 = Math.max(k2, K[2][i]);
-      let k4 = Math.round(lv.u(lv.z(k3) + P.wMin + solW[i]));
+      let k4 = Math.round(lv.u(lv.z(k3) + TP.wMin + solW[i]));
       while (lv.z(k4) - lv.z(k3) < minWhite) k4++;
+      if (k4 > kT && lv.z(kT) - lv.z(k3) >= minWhite) k4 = kT; // stay within the maximum
       if (k4 <= k3) k4 = k3 + 1; // the viewing side is always covered by white
       const g = (y + bp) * NX + (x + bp);
       L[order[0]][0].bot[g] = kb;
@@ -249,7 +324,7 @@ export function processImage(P, rgba, nx, ny, progress = () => {}) {
           const xx = x + (d === 0 ? 1 : d === 1 ? -1 : 0), yy = y + (d === 2 ? 1 : d === 3 ? -1 : 0);
           if (xx < 0 || yy < 0 || xx >= nx || yy >= ny) continue;
           const h = (yy + bp) * NX + (xx + bp);
-          if (W1.top[h] > W1.bot[h] && W1.bot[h] === t) {
+          if (W1.top[h] > W1.bot[h] && W1.bot[h] === t && t + 1 <= Math.max(kT, maxTop)) {
             upper.top[g] = t + 1;
             if (t + 1 > maxTop) maxTop = t + 1;
             changed++;
@@ -260,10 +335,7 @@ export function processImage(P, rgba, nx, ny, progress = () => {}) {
     }
     if (!changed) break;
   }
-  let frameK = maxTop;
-  if (P.frameT > 0) {
-    frameK = Math.max(1, Math.round(lv.u(P.frameT)));
-  }
+  const frameK = kT; // the frame is exactly the maximum thickness
   if (bp > 0) {
     for (let y = 0; y < NY; y++) {
       for (let x = 0; x < NX; x++) {
@@ -281,7 +353,7 @@ export function processImage(P, rgba, nx, ny, progress = () => {}) {
 
   // ---------- 5. simulate transmission ----------
   // normalized so that the thinnest possible stack (base + minimum relief, no color) is 1
-  const base = aW.map((a) => Math.exp(a * (zb + P.wMin)));
+  const base = aW.map((a) => Math.exp(a * (zb + TP.wMin)));
   const T = [new Float32Array(NN), new Float32Array(NN), new Float32Array(NN)];
   const vol = [0, 0, 0, 0];
   const layerCount = [0, 0, 0, 0];
