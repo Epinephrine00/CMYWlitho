@@ -1,6 +1,8 @@
 import { Viewer } from './viewer.js';
 import { kelvinToRgb, BODY_NAMES } from './core/color.js';
 import { ORDERS, thicknessPlan } from './core/pipeline.js';
+import { FILTER_DEFAULTS } from './core/filters.js';
+import { Editor, defaultEditState, isIdentity, renderEdited } from './editor.js';
 
 // ------------------------------------------------------------------ parameters
 const FIL_DEFAULTS = {
@@ -44,13 +46,9 @@ const SCHEMA = [
     ],
   },
   {
-    id: 'image', title: '이미지 보정', tag: 'tone',
-    fields: [
-      { key: 'brightness', label: '밝기', min: -0.5, max: 0.5, step: 0.01, def: 0 },
-      { key: 'contrast', label: '대비', min: 0.4, max: 2, step: 0.01, def: 1 },
-      { key: 'saturation', label: '채도', min: 0, max: 2.5, step: 0.01, def: 1.25 },
-      { key: 'gamma', label: '감마', min: 0.4, max: 2.5, step: 0.01, def: 1 },
-    ],
+    // edited in the photo editor (filters tab), not in the sidebar
+    id: 'image', hidden: true,
+    fields: Object.entries(FILTER_DEFAULTS).map(([key, def]) => ({ key, def })),
   },
   { id: 'fil', title: '필라멘트 보정', tag: 'optics', custom: 'filaments' },
   {
@@ -115,7 +113,7 @@ function buildParams() {
   const host = $('#param-groups');
   host.innerHTML = '';
   const mobile = matchMedia('(max-width: 820px)').matches;
-  SCHEMA.forEach((g, gi) => {
+  SCHEMA.filter((g) => !g.hidden).forEach((g, gi) => {
     const body = h('div', { class: 'group__body' });
     const det = h('details', { class: 'group', open: mobile ? gi === 0 : g.open },
       h('summary', {}, g.title, h('span', { class: 'group__tag' }, g.tag)), body);
@@ -246,7 +244,10 @@ function syncAspect(changed) {
 }
 
 // ------------------------------------------------------------------ image source
-let img = null; // ImageBitmap | HTMLCanvasElement
+let img = null; // edited image the pipeline uses: ImageBitmap | HTMLCanvasElement
+let srcImg = null; // as loaded
+let maskImg = null; // shape mask (alpha) at img's size, or null
+let editState = defaultEditState();
 let imgName = 'cmywlitho';
 
 function sampleImage() {
@@ -304,16 +305,53 @@ function sampleImage() {
 }
 
 async function setImage(source, name) {
-  img = source;
+  srcImg = source;
+  editState = defaultEditState();
   imgName = (name || 'cmywlitho').replace(/\.[^.]+$/, '').replace(/[^\w\-가-힣]+/g, '_').slice(0, 40) || 'cmywlitho';
-  const thumb = $('#thumb');
-  const tc = document.createElement('canvas');
-  tc.width = 320; tc.height = Math.round((320 * img.height) / img.width);
-  tc.getContext('2d').drawImage(img, 0, 0, tc.width, tc.height);
-  thumb.src = tc.toDataURL('image/jpeg', 0.8);
   $('#drop-title').textContent = name || '샘플 이미지 사용 중';
+  applyEdit();
+}
+
+/** Turn the source + edit state into the image (and shape mask) the pipeline uses. */
+function applyEdit() {
+  if (isIdentity(editState)) {
+    img = srcImg;
+    maskImg = null;
+  } else {
+    const r = renderEdited(srcImg, editState);
+    img = r.canvas;
+    maskImg = r.mask;
+  }
+  const tc = document.createElement('canvas');
+  tc.width = 320; tc.height = Math.max(1, Math.round((320 * img.height) / img.width));
+  const tg = tc.getContext('2d');
+  tg.fillStyle = '#121419';
+  tg.fillRect(0, 0, tc.width, tc.height);
+  if (maskImg) {
+    const t2 = document.createElement('canvas');
+    t2.width = tc.width; t2.height = tc.height;
+    const g2 = t2.getContext('2d');
+    g2.drawImage(img, 0, 0, tc.width, tc.height);
+    g2.globalCompositeOperation = 'destination-in';
+    g2.drawImage(maskImg, 0, 0, tc.width, tc.height);
+    tg.drawImage(t2, 0, 0);
+  } else tg.drawImage(img, 0, 0, tc.width, tc.height);
+  $('#thumb').src = tc.toDataURL('image/jpeg', 0.8);
+  $('#edit-badge').hidden = isIdentity(editState);
   syncAspect();
   schedule(0);
+}
+
+const editor = new Editor();
+async function openEditor() {
+  if (!srcImg) return;
+  const filters = Object.fromEntries(Object.keys(FILTER_DEFAULTS).map((k) => [k, P[k]]));
+  const r = await editor.open(srcImg, editState, filters);
+  if (!r) return;
+  editState = r.state;
+  Object.assign(P, r.filters);
+  saveParams();
+  applyEdit();
 }
 
 async function loadFile(file) {
@@ -421,10 +459,23 @@ function run() {
   else if (iar < ar) { sh = img.width / ar; sy = (img.height - sh) / 2; }
   g.drawImage(img, sx, sy, sw, sh, 0, 0, grid.nx, grid.ny);
   const data = g.getImageData(0, 0, grid.nx, grid.ny).data;
+  let mask = null;
+  if (maskImg) {
+    g.clearRect(0, 0, grid.nx, grid.ny);
+    g.drawImage(maskImg, sx * (maskImg.width / img.width), sy * (maskImg.height / img.height),
+      sw * (maskImg.width / img.width), sh * (maskImg.height / img.height), 0, 0, grid.nx, grid.ny);
+    const md = g.getImageData(0, 0, grid.nx, grid.ny).data;
+    mask = new Uint8Array(grid.nx * grid.ny);
+    let on = 0;
+    for (let i = 0; i < mask.length; i++) if (md[i * 4 + 3] >= 128) { mask[i] = 1; on++; }
+    if (!on) { toast('모양 안에 남는 픽셀이 없습니다. 자르기 영역을 확인하세요.', true); return; }
+  }
   jobId++;
   const params = { ...structuredClone(P), pixel: grid.pixel, border: Math.round(P.border / grid.pixel) * grid.pixel };
   showBusy(0.02, '이미지 준비');
-  worker.postMessage({ type: 'process', id: jobId, params, rgba: data.buffer, nx: grid.nx, ny: grid.ny }, [data.buffer]);
+  const transfer = [data.buffer];
+  if (mask) transfer.push(mask.buffer);
+  worker.postMessage({ type: 'process', id: jobId, params, rgba: data.buffer, mask: mask && mask.buffer, nx: grid.nx, ny: grid.ny }, transfer);
   updateWarnings(grid);
 }
 
@@ -479,7 +530,7 @@ function drawLit() {
     out[i] = enc(lut[src[i]] * L[0]);
     out[i + 1] = enc(lut[src[i + 1]] * L[1]);
     out[i + 2] = enc(lut[src[i + 2]] * L[2]);
-    out[i + 3] = 255;
+    out[i + 3] = src[i + 3];
   }
   b.getContext('2d').putImageData(new ImageData(out, r.NX, r.NY), 0, 0);
 }
@@ -681,6 +732,7 @@ $('#reset-params').addEventListener('click', () => {
 
 buildParams();
 setupDrop();
+$('#edit-open').addEventListener('click', openEditor);
 setupViewerControls();
 setupExports();
 setupPageFx();

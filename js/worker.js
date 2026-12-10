@@ -23,9 +23,9 @@ self.onmessage = async (e) => {
   }
 };
 
-async function handleProcess({ id, params, rgba, nx, ny }) {
+async function handleProcess({ id, params, rgba, nx, ny, mask }) {
   const progress = (p, label) => post({ type: 'progress', id, p, label });
-  const res = processImage(params, new Uint8ClampedArray(rgba), nx, ny, progress);
+  const res = processImage(params, new Uint8ClampedArray(rgba), nx, ny, progress, mask ? new Uint8Array(mask) : null);
   const meshes = [];
   for (let b = 0; b < 4; b++) {
     progress(0.55 + b * 0.1, `${BODY_NAMES[b]} 메쉬 생성 중`);

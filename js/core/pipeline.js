@@ -10,6 +10,7 @@
 // 5. simulate the backlit result from the quantized stack
 
 import { srgbToLinear, linearToSrgb, filamentAlpha } from './color.js';
+import { filterImage } from './filters.js';
 
 export const ORDERS = ['CMY', 'CYM', 'MCY', 'MYC', 'YCM', 'YMC'];
 const LETTER_TO_BODY = { C: 0, M: 1, Y: 2 };
@@ -87,38 +88,87 @@ export function gaussBlur(arr, w, h, sigma) {
   return boxBlur(arr, w, h, r, 3);
 }
 
+/** Close diagonal-only contacts (2×2 checkerboards) by switching a cell on, so that two
+ *  solid cells never touch along a single edge (non-manifold). Returns the cells added. */
+function fillDiagonals(on, W, H) {
+  const added = [];
+  for (let pass = 0, changed = true; changed && pass < 16; pass++) {
+    changed = false;
+    for (let y = 0; y < H - 1; y++) {
+      for (let x = 0; x < W - 1; x++) {
+        const i = y * W + x;
+        const a = on[i], b = on[i + 1], c = on[i + W], d = on[i + W + 1];
+        if (a && d && !b && !c) { on[i + 1] = 1; added.push(i + 1); changed = true; }
+        else if (b && c && !a && !d) { on[i] = 1; added.push(i); changed = true; }
+      }
+    }
+  }
+  return added;
+}
+
+/** Exact squared Euclidean distance to the nearest `inside` cell (Felzenszwalb–Huttenlocher). */
+function distanceSq(inside, W, H) {
+  const INF = 1e20;
+  const D = new Float64Array(W * H);
+  for (let i = 0; i < W * H; i++) D[i] = inside[i] ? 0 : INF;
+  const n = Math.max(W, H);
+  const f = new Float64Array(n), d = new Float64Array(n), v = new Int32Array(n), z = new Float64Array(n + 1);
+  const pass = (len) => {
+    let k = 0;
+    v[0] = 0; z[0] = -Infinity; z[1] = Infinity;
+    for (let q = 1; q < len; q++) {
+      let s = (f[q] + q * q - (f[v[k]] + v[k] * v[k])) / (2 * q - 2 * v[k]);
+      while (s <= z[k]) {
+        k--;
+        s = (f[q] + q * q - (f[v[k]] + v[k] * v[k])) / (2 * q - 2 * v[k]);
+      }
+      k++;
+      v[k] = q; z[k] = s; z[k + 1] = Infinity;
+    }
+    k = 0;
+    for (let q = 0; q < len; q++) {
+      while (z[k + 1] < q) k++;
+      const p = v[k];
+      d[q] = (q - p) * (q - p) + f[p];
+    }
+  };
+  for (let x = 0; x < W; x++) {
+    for (let y = 0; y < H; y++) f[y] = D[y * W + x];
+    pass(H);
+    for (let y = 0; y < H; y++) D[y * W + x] = d[y];
+  }
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) f[x] = D[y * W + x];
+    pass(W);
+    for (let x = 0; x < W; x++) D[y * W + x] = d[x];
+  }
+  return D;
+}
+
 /**
  * @param {object} P   parameters (see main.js DEFAULTS)
  * @param {Uint8ClampedArray} rgba  image resampled to nx × ny
+ * @param {Uint8Array|null} mask    optional shape: 1 = print this pixel, 0 = leave it out
  */
-export function processImage(P, rgba, nx, ny, progress = () => {}) {
+export function processImage(P, rgba, nx, ny, progress = () => {}, mask = null) {
+  if (mask) {
+    mask = mask.slice();
+    fillDiagonals(mask, nx, ny);
+  }
   const N = nx * ny;
   const pitch = P.pixel;
   const lv = makeLevels(P.firstLayer, P.layer);
 
   // ---------- 1. adjust ----------
+  const flt = filterImage(rgba, nx, ny, P);
   const lin = new Float32Array(N * 3);
   const adjusted = new Uint8ClampedArray(N * 4);
-  const gInv = 1 / Math.max(0.05, P.gamma);
   for (let i = 0; i < N; i++) {
-    const a = rgba[i * 4 + 3] / 255;
-    let r = (rgba[i * 4] / 255) * a + (1 - a);
-    let g = (rgba[i * 4 + 1] / 255) * a + (1 - a);
-    let b = (rgba[i * 4 + 2] / 255) * a + (1 - a);
-    r = (r - 0.5) * P.contrast + 0.5 + P.brightness;
-    g = (g - 0.5) * P.contrast + 0.5 + P.brightness;
-    b = (b - 0.5) * P.contrast + 0.5 + P.brightness;
-    const Y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    r = Y + (r - Y) * P.saturation;
-    g = Y + (g - Y) * P.saturation;
-    b = Y + (b - Y) * P.saturation;
-    r = Math.pow(Math.min(1, Math.max(0, r)), gInv);
-    g = Math.pow(Math.min(1, Math.max(0, g)), gInv);
-    b = Math.pow(Math.min(1, Math.max(0, b)), gInv);
-    adjusted[i * 4] = r * 255;
-    adjusted[i * 4 + 1] = g * 255;
-    adjusted[i * 4 + 2] = b * 255;
-    adjusted[i * 4 + 3] = 255;
+    const r = flt[i * 3], g = flt[i * 3 + 1], b = flt[i * 3 + 2];
+    adjusted[i * 4] = r * 255 + 0.5;
+    adjusted[i * 4 + 1] = g * 255 + 0.5;
+    adjusted[i * 4 + 2] = b * 255 + 0.5;
+    adjusted[i * 4 + 3] = mask && !mask[i] ? 0 : 255;
     lin[i * 3] = srgbToLinear(r);
     lin[i * 3 + 1] = srgbToLinear(g);
     lin[i * 3 + 2] = srgbToLinear(b);
@@ -287,6 +337,7 @@ export function processImage(P, rgba, nx, ny, progress = () => {}) {
   for (let y = 0; y < ny; y++) {
     for (let x = 0; x < nx; x++) {
       const i = y * nx + x;
+      if (mask && !mask[i]) continue; // outside the shape: no material at all
       const k1 = K[0][i];
       const k2 = Math.max(k1, K[1][i]);
       const k3 = Math.max(k2, K[2][i]);
@@ -317,6 +368,7 @@ export function processImage(P, rgba, nx, ny, progress = () => {}) {
     let changed = 0;
     for (let y = 0; y < ny; y++) {
       for (let x = 0; x < nx; x++) {
+        if (mask && !mask[y * nx + x]) continue;
         const g = (y + bp) * NX + (x + bp);
         const upper = W1.top[g] > W1.bot[g] ? W1 : W0;
         const t = upper.top[g];
@@ -336,7 +388,24 @@ export function processImage(P, rgba, nx, ny, progress = () => {}) {
     if (!changed) break;
   }
   const frameK = kT; // the frame is exactly the maximum thickness
-  if (bp > 0) {
+  if (bp > 0 && mask) {
+    // the frame follows the shape: everything within `border` of it (Euclidean offset)
+    const inside = new Uint8Array(NN);
+    for (let y = 0; y < ny; y++) for (let x = 0; x < nx; x++) if (mask[y * nx + x]) inside[(y + bp) * NX + x + bp] = 1;
+    const D = distanceSq(inside, NX, NY);
+    const r2 = (bp + 0.25) * (bp + 0.25);
+    const solid = inside.slice();
+    for (let g = 0; g < NN; g++) {
+      if (inside[g] || D[g] > r2) continue;
+      solid[g] = 1;
+      W0.bot[g] = 0;
+      W0.top[g] = frameK;
+    }
+    for (const g of fillDiagonals(solid, NX, NY)) {
+      W0.bot[g] = 0;
+      W0.top[g] = frameK;
+    }
+  } else if (bp > 0) {
     for (let y = 0; y < NY; y++) {
       for (let x = 0; x < NX; x++) {
         if (x >= bp && x < bp + nx && y >= bp && y < bp + ny) continue;
@@ -370,9 +439,10 @@ export function processImage(P, rgba, nx, ny, progress = () => {}) {
         if (iv.top[g] > layerCount[b]) layerCount[b] = iv.top[g];
       }
     }
-    T[0][g] = Math.exp(-o0) * base[0];
-    T[1][g] = Math.exp(-o1) * base[1];
-    T[2][g] = Math.exp(-o2) * base[2];
+    const solid = W0.top[g] > W0.bot[g] || W1.top[g] > W1.bot[g];
+    T[0][g] = solid ? Math.exp(-o0) * base[0] : 0;
+    T[1][g] = solid ? Math.exp(-o1) * base[1] : 0;
+    T[2][g] = solid ? Math.exp(-o2) * base[2] : 0;
   }
   const sigma = P.diffuse / pitch;
   for (let ch = 0; ch < 3; ch++) gaussBlur(T[ch], NX, NY, sigma);
@@ -381,16 +451,25 @@ export function processImage(P, rgba, nx, ny, progress = () => {}) {
     trans[g * 4] = linearToSrgb(T[0][g]) * 255 + 0.5;
     trans[g * 4 + 1] = linearToSrgb(T[1][g]) * 255 + 0.5;
     trans[g * 4 + 2] = linearToSrgb(T[2][g]) * 255 + 0.5;
-    trans[g * 4 + 3] = 255;
+    trans[g * 4 + 3] = W0.top[g] > W0.bot[g] || W1.top[g] > W1.bot[g] ? 255 : 0;
   }
   // original (adjusted) at the same grid incl. border, for side-by-side comparison
   const orig = new Uint8ClampedArray(NN * 4);
   for (let g = 0; g < NN; g++) {
     orig[g * 4] = orig[g * 4 + 1] = orig[g * 4 + 2] = 24;
-    orig[g * 4 + 3] = 255;
+    orig[g * 4 + 3] = trans[g * 4 + 3];
   }
   for (let y = 0; y < ny; y++) {
     orig.set(adjusted.subarray(y * nx * 4, (y + 1) * nx * 4), ((y + bp) * NX + bp) * 4);
+  }
+  if (mask) {
+    // frame cells that fall inside the image area but outside the shape
+    for (let g = 0; g < NN; g++) {
+      if (trans[g * 4 + 3] && !orig[g * 4 + 3]) {
+        orig[g * 4] = orig[g * 4 + 1] = orig[g * 4 + 2] = 24;
+        orig[g * 4 + 3] = 255;
+      }
+    }
   }
 
   const area = pitch * pitch;
