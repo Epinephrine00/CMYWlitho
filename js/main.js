@@ -1,7 +1,6 @@
 import { Viewer } from './viewer.js';
 import { kelvinToRgb, BODY_NAMES } from './core/color.js';
 import { ORDERS, thicknessPlan } from './core/pipeline.js';
-import { FILTER_DEFAULTS } from './core/filters.js';
 import { Editor, defaultEditState, isIdentity, renderEdited } from './editor.js';
 
 // ------------------------------------------------------------------ parameters
@@ -20,7 +19,8 @@ const SCHEMA = [
       { key: 'height', label: '세로 (테두리 포함)', unit: 'mm', min: 10, max: 400, step: 1, def: 75 },
       { key: 'lockAspect', label: '이미지 비율 유지', type: 'toggle', def: true, hint: '끄면 가로×세로에 맞게 이미지를 잘라 채웁니다.' },
       { key: 'pixel', label: '픽셀 크기 (XY 해상도)', unit: 'mm', min: 0.1, max: 1.5, step: 0.01, def: 0.25 },
-      { key: 'border', label: '테두리 폭', unit: 'mm', min: 0, max: 20, step: 0.5, def: 3 },
+      // set in the border dialog, not in the sidebar
+      { key: 'border', hidden: true, def: 3 },
     ],
   },
   {
@@ -46,9 +46,13 @@ const SCHEMA = [
     ],
   },
   {
-    // edited in the photo editor (filters tab), not in the sidebar
-    id: 'image', hidden: true,
-    fields: Object.entries(FILTER_DEFAULTS).map(([key, def]) => ({ key, def })),
+    id: 'image', title: '이미지 보정', tag: 'tone',
+    fields: [
+      { key: 'brightness', label: '밝기', min: -0.5, max: 0.5, step: 0.01, def: 0 },
+      { key: 'contrast', label: '대비', min: 0.4, max: 2, step: 0.01, def: 1 },
+      { key: 'saturation', label: '채도', min: 0, max: 2.5, step: 0.01, def: 1.25 },
+      { key: 'gamma', label: '감마', min: 0.4, max: 2.5, step: 0.01, def: 1 },
+    ],
   },
   { id: 'fil', title: '필라멘트 보정', tag: 'optics', custom: 'filaments' },
   {
@@ -72,7 +76,7 @@ function loadParams() {
     if (s && typeof s === 'object') {
       const out = { ...structuredClone(DEFAULTS), ...s };
       out.fil = { ...structuredClone(FIL_DEFAULTS), ...(s.fil || {}) };
-      delete out.frameT;
+      for (const k of ['frameT', 'hue', 'warmth', 'sharpen']) delete out[k];
       return out;
     }
   } catch {}
@@ -118,7 +122,7 @@ function buildParams() {
     const det = h('details', { class: 'group', open: mobile ? gi === 0 : g.open },
       h('summary', {}, g.title, h('span', { class: 'group__tag' }, g.tag)), body);
     if (g.custom === 'filaments') buildFilaments(body);
-    else g.fields.forEach((f) => body.append(buildField(f)));
+    else g.fields.filter((f) => !f.hidden).forEach((f) => body.append(buildField(f)));
     host.append(det);
   });
   syncAspect();
@@ -246,7 +250,7 @@ function syncAspect(changed) {
 // ------------------------------------------------------------------ image source
 let img = null; // edited image the pipeline uses: ImageBitmap | HTMLCanvasElement
 let srcImg = null; // as loaded
-let maskImg = null; // shape mask (alpha) at img's size, or null
+let maskPaint = null; // fills the vector outline into a rect of img's frame, or null
 let editState = defaultEditState();
 let imgName = 'cmywlitho';
 
@@ -316,28 +320,28 @@ async function setImage(source, name) {
 function applyEdit() {
   if (isIdentity(editState)) {
     img = srcImg;
-    maskImg = null;
+    maskPaint = null;
   } else {
     const r = renderEdited(srcImg, editState);
     img = r.canvas;
-    maskImg = r.mask;
+    maskPaint = r.paint;
   }
   const tc = document.createElement('canvas');
   tc.width = 320; tc.height = Math.max(1, Math.round((320 * img.height) / img.width));
   const tg = tc.getContext('2d');
   tg.fillStyle = '#121419';
   tg.fillRect(0, 0, tc.width, tc.height);
-  if (maskImg) {
+  if (maskPaint) {
     const t2 = document.createElement('canvas');
     t2.width = tc.width; t2.height = tc.height;
     const g2 = t2.getContext('2d');
     g2.drawImage(img, 0, 0, tc.width, tc.height);
     g2.globalCompositeOperation = 'destination-in';
-    g2.drawImage(maskImg, 0, 0, tc.width, tc.height);
+    maskPaint(g2, 0, 0, tc.width, tc.height);
     tg.drawImage(t2, 0, 0);
   } else tg.drawImage(img, 0, 0, tc.width, tc.height);
   $('#thumb').src = tc.toDataURL('image/jpeg', 0.8);
-  $('#edit-badge').hidden = isIdentity(editState);
+  $('#edit-badge').hidden = !maskPaint;
   syncAspect();
   schedule(0);
 }
@@ -345,11 +349,14 @@ function applyEdit() {
 const editor = new Editor();
 async function openEditor() {
   if (!srcImg) return;
-  const filters = Object.fromEntries(Object.keys(FILTER_DEFAULTS).map((k) => [k, P[k]]));
-  const r = await editor.open(srcImg, editState, filters);
+  const r = await editor.open(srcImg, editState, { border: P.border, total: P.total, width: P.width });
   if (!r) return;
   editState = r.state;
-  Object.assign(P, r.filters);
+  P.border = r.border;
+  P.total = r.total;
+  const tc = controls.total;
+  if (tc) { tc.input.value = fmt(P.total, tc.d); tc.range.value = P.total; }
+  syncThick('total');
   saveParams();
   applyEdit();
 }
@@ -424,24 +431,27 @@ function schedule(delay = 350) {
   timer = setTimeout(run, delay);
 }
 
-function gridFor() {
+// A shaped (vector) outline sits half a cell inside the image grid on every side, so the
+// grid gets one extra cell per axis and the outline box spans exactly iw × ih.
+function gridFor(shaped = !!maskPaint) {
   const b2 = 2 * P.border;
   const iw = Math.max(1, P.width - b2);
   const ih = Math.max(1, (P.lockAspect && img ? (P.width - b2) * (img.height / img.width) : P.height - b2));
+  const ex = shaped ? 1 : 0;
   let pixel = P.pixel;
-  let nx = Math.max(2, Math.round(iw / pixel));
-  let ny = Math.max(2, Math.round(ih / pixel));
+  let nx = Math.max(2, Math.round(iw / pixel)) + ex;
+  let ny = Math.max(2, Math.round(ih / pixel)) + ex;
   let clamped = false;
   if (nx * ny > MAX_PIXELS) {
     const s = Math.sqrt((nx * ny) / MAX_PIXELS);
     pixel = pixel * s;
-    nx = Math.max(2, Math.round(iw / pixel));
-    ny = Math.max(2, Math.round(ih / pixel));
+    nx = Math.max(2, Math.round(iw / pixel)) + ex;
+    ny = Math.max(2, Math.round(ih / pixel)) + ex;
     clamped = true;
   }
   // keep the real width exact: pixel derived from the rounded grid
-  pixel = iw / nx;
-  return { nx, ny, pixel, iw, ih, clamped };
+  pixel = iw / (nx - ex);
+  return { nx, ny, pixel, iw, ih, clamped, shaped };
 }
 
 function run() {
@@ -453,29 +463,42 @@ function run() {
   g.imageSmoothingEnabled = true;
   g.imageSmoothingQuality = 'high';
   // cover-fit (crop) when the aspect is not locked
-  const ar = grid.nx / grid.ny, iar = img.width / img.height;
+  const ex = grid.shaped ? 1 : 0;
+  const ar = (grid.nx - ex) / (grid.ny - ex), iar = img.width / img.height;
   let sx = 0, sy = 0, sw = img.width, sh = img.height;
   if (iar > ar) { sw = img.height * ar; sx = (img.width - sw) / 2; }
   else if (iar < ar) { sh = img.width / ar; sy = (img.height - sh) / 2; }
-  g.drawImage(img, sx, sy, sw, sh, 0, 0, grid.nx, grid.ny);
+  if (grid.shaped) {
+    // image box ↔ [0.5, n − 0.5]; the half cells outside get the stretched image underneath
+    g.drawImage(img, sx, sy, sw, sh, 0, 0, grid.nx, grid.ny);
+    g.drawImage(img, sx, sy, sw, sh, 0.5, 0.5, grid.nx - 1, grid.ny - 1);
+  } else g.drawImage(img, sx, sy, sw, sh, 0, 0, grid.nx, grid.ny);
   const data = g.getImageData(0, 0, grid.nx, grid.ny).data;
-  let mask = null;
-  if (maskImg) {
-    g.clearRect(0, 0, grid.nx, grid.ny);
-    g.drawImage(maskImg, sx * (maskImg.width / img.width), sy * (maskImg.height / img.height),
-      sw * (maskImg.width / img.width), sh * (maskImg.height / img.height), 0, 0, grid.nx, grid.ny);
-    const md = g.getImageData(0, 0, grid.nx, grid.ny).data;
-    mask = new Uint8Array(grid.nx * grid.ny);
+  let bpx = Math.round(P.border / grid.pixel);
+  if (grid.shaped && bpx > 0 && bpx < 3) bpx = 3;
+  let shape = null;
+  if (grid.shaped) {
+    // the outline, rasterised finely; the worker turns it into a distance field
+    const NXt = grid.nx + 2 * bpx, NYt = grid.ny + 2 * bpx;
+    const s = Math.max(2, Math.min(8, Math.floor(Math.sqrt(4e6 / (NXt * NYt)))));
+    const mc = document.createElement('canvas');
+    mc.width = grid.nx * s; mc.height = grid.ny * s;
+    const mg = mc.getContext('2d', { willReadFrequently: true });
+    const k = (grid.nx - 1) / sw; // grid cells per image px
+    maskPaint(mg, ((0 - sx) * k + 0.5) * s, ((0 - sy) * k + 0.5) * s, img.width * k * s, img.height * k * s);
+    const md = mg.getImageData(0, 0, mc.width, mc.height).data;
+    const bits = new Uint8Array(mc.width * mc.height);
     let on = 0;
-    for (let i = 0; i < mask.length; i++) if (md[i * 4 + 3] >= 128) { mask[i] = 1; on++; }
-    if (!on) { toast('모양 안에 남는 픽셀이 없습니다. 자르기 영역을 확인하세요.', true); return; }
+    for (let i = 0; i < bits.length; i++) if (md[i * 4 + 3] >= 128) { bits[i] = 1; on++; }
+    if (!on) { toast('모양 안에 남는 영역이 없습니다. 테두리 설정을 확인하세요.', true); return; }
+    shape = { s, bits: bits.buffer };
   }
   jobId++;
-  const params = { ...structuredClone(P), pixel: grid.pixel, border: Math.round(P.border / grid.pixel) * grid.pixel };
+  const params = { ...structuredClone(P), pixel: grid.pixel, border: bpx * grid.pixel };
   showBusy(0.02, '이미지 준비');
   const transfer = [data.buffer];
-  if (mask) transfer.push(mask.buffer);
-  worker.postMessage({ type: 'process', id: jobId, params, rgba: data.buffer, mask: mask && mask.buffer, nx: grid.nx, ny: grid.ny }, transfer);
+  if (shape) transfer.push(shape.bits);
+  worker.postMessage({ type: 'process', id: jobId, params, rgba: data.buffer, shape, nx: grid.nx, ny: grid.ny }, transfer);
   updateWarnings(grid);
 }
 
@@ -565,6 +588,7 @@ function updateWarnings(grid) {
   if (P.pixel < P.nozzle / 2) w.push(`픽셀(${P.pixel} mm)이 노즐 지름의 절반보다 작습니다. 프린터가 표현하지 못하는 디테일이 생깁니다.`);
   if (P.layer > P.nozzle * 0.8) w.push(`레이어 높이(${P.layer})가 노즐 지름의 80%를 넘습니다.`);
   if (P.firstLayer > P.nozzle * 0.8) w.push(`첫 레이어(${P.firstLayer})가 노즐 지름의 80%를 넘습니다.`);
+  if (grid.shaped && P.border > 0 && P.border < 3 * grid.pixel) w.push(`모양 테두리는 최소 픽셀 3개 폭이라 ${fmt(3 * grid.pixel, 2)} mm로 출력됩니다.`);
   const tp = thicknessPlan(P);
   if (tp.budget < 3 * P.layer) w.push(`최대 두께(${fmt(tp.total, 1)} mm)가 바닥 + 최소 화이트에 비해 너무 얇아 명암과 색을 표현할 여유가 거의 없습니다.`);
   else if (!P.autoThick && tp.wMax <= tp.wMin) w.push('보는 쪽 화이트 최대 두께가 최소 두께보다 커야 명암이 생깁니다.');

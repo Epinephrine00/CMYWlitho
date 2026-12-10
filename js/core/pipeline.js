@@ -11,6 +11,7 @@
 
 import { srgbToLinear, linearToSrgb, filamentAlpha } from './color.js';
 import { filterImage } from './filters.js';
+import { insideArea } from './cut.js';
 
 export const ORDERS = ['CMY', 'CYM', 'MCY', 'MYC', 'YCM', 'YMC'];
 const LETTER_TO_BODY = { C: 0, M: 1, Y: 2 };
@@ -88,24 +89,6 @@ export function gaussBlur(arr, w, h, sigma) {
   return boxBlur(arr, w, h, r, 3);
 }
 
-/** Close diagonal-only contacts (2×2 checkerboards) by switching a cell on, so that two
- *  solid cells never touch along a single edge (non-manifold). Returns the cells added. */
-function fillDiagonals(on, W, H) {
-  const added = [];
-  for (let pass = 0, changed = true; changed && pass < 16; pass++) {
-    changed = false;
-    for (let y = 0; y < H - 1; y++) {
-      for (let x = 0; x < W - 1; x++) {
-        const i = y * W + x;
-        const a = on[i], b = on[i + 1], c = on[i + W], d = on[i + W + 1];
-        if (a && d && !b && !c) { on[i + 1] = 1; added.push(i + 1); changed = true; }
-        else if (b && c && !a && !d) { on[i] = 1; added.push(i); changed = true; }
-      }
-    }
-  }
-  return added;
-}
-
 /** Exact squared Euclidean distance to the nearest `inside` cell (Felzenszwalb–Huttenlocher). */
 function distanceSq(inside, W, H) {
   const INF = 1e20;
@@ -146,15 +129,84 @@ function distanceSq(inside, W, H) {
 }
 
 /**
+ * Vector outline → signed distance at the grid corners (cell units, < 0 inside).
+ * `bits` is the shape rasterised at `s` samples per cell over the image area (it is already
+ * inset by half a cell, so straight edges of the box run through cell middles).
+ * φin is the shape itself, φout = φin − border is the outer edge of the frame.
+ */
+function shapeField({ s, bits }, nx, ny, bp, NX, NY) {
+  const SW = NX * s, SH = NY * s, IW = nx * s;
+  const set = new Uint8Array(SW * SH);
+  for (let y = 0; y < ny * s; y++) {
+    const row = (y + bp * s) * SW + bp * s;
+    for (let x = 0; x < IW; x++) set[row + x] = bits[y * IW + x] ? 1 : 0;
+  }
+  const Dout = distanceSq(set, SW, SH); // to the nearest inside sample
+  for (let q = 0; q < set.length; q++) set[q] ^= 1;
+  const Din = distanceSq(set, SW, SH); // to the nearest outside sample (set = outside now)
+  const sd = new Float32Array(SW * SH);
+  for (let q = 0; q < sd.length; q++) sd[q] = set[q] ? Math.sqrt(Dout[q]) - 0.5 : 0.5 - Math.sqrt(Din[q]);
+
+  const CW = NX + 1, CH = NY + 1;
+  const EPS = 0.02; // keep corners off the outline (no zero-length edges)
+  const snap = (v) => (v < 0 ? (v > -EPS ? -EPS : v) : v < EPS ? EPS : v);
+  const phiIn = new Float32Array(CW * CH), phiOut = new Float32Array(CW * CH);
+  for (let cj = 0; cj < CH; cj++) {
+    const Y = Math.min(SH - 1, Math.max(0, cj * s - 0.5));
+    const y0 = Math.min(SH - 2, Math.floor(Y)), fy = Y - y0;
+    for (let ci = 0; ci < CW; ci++) {
+      const X = Math.min(SW - 1, Math.max(0, ci * s - 0.5));
+      const x0 = Math.min(SW - 2, Math.floor(X)), fx = X - x0;
+      const q = y0 * SW + x0;
+      let v = (sd[q] * (1 - fx) + sd[q + 1] * fx) * (1 - fy) + (sd[q + SW] * (1 - fx) + sd[q + SW + 1] * fx) * fy;
+      v /= s;
+      // the image area's own border is outside the (inset) shape
+      if (ci <= bp || cj <= bp || ci >= bp + nx || cj >= bp + ny) v = Math.max(v, 0.25);
+      const c = cj * CW + ci;
+      phiIn[c] = snap(v);
+      phiOut[c] = bp > 0 ? snap(v - bp) : phiIn[c];
+    }
+  }
+  // cell types: 0 empty, 1 image, 2 frame, 3 split by the shape, 4 split by the frame's edge
+  const NN = NX * NY;
+  const ctype = new Uint8Array(NN), cutType = new Uint8Array(NN), inFrac = new Float32Array(NN);
+  const imgMask = new Uint8Array(nx * ny);
+  for (let j = 0; j < NY; j++) {
+    for (let i = 0; i < NX; i++) {
+      const c0 = j * CW + i, cs = [c0, c0 + 1, c0 + CW + 1, c0 + CW];
+      let nIn = 0, nOut = 0;
+      for (const c of cs) { if (phiIn[c] < 0) nIn++; if (phiOut[c] < 0) nOut++; }
+      const g = j * NX + i;
+      let t = 0;
+      if (nIn > 0 && nIn < 4) t = 3;
+      else if (nIn === 4) t = 1;
+      else if (nOut > 0 && nOut < 4) t = 4;
+      else if (nOut === 4) t = 2;
+      ctype[g] = t;
+      if (t === 3) { cutType[g] = 1; inFrac[g] = insideArea(phiIn, CW, i, j); }
+      else if (t === 4) { cutType[g] = 2; inFrac[g] = insideArea(phiOut, CW, i, j); }
+      else inFrac[g] = 1;
+      if (t === 1 || t === 3) imgMask[(j - bp) * nx + (i - bp)] = 1;
+    }
+  }
+  return { phiIn, phiOut, ctype, cutType, inFrac, imgMask };
+}
+
+/**
  * @param {object} P   parameters (see main.js DEFAULTS)
  * @param {Uint8ClampedArray} rgba  image resampled to nx × ny
- * @param {Uint8Array|null} mask    optional shape: 1 = print this pixel, 0 = leave it out
+ * @param {{s: number, bits: Uint8Array}|null} shape  optional vector outline, rasterised finely
+ *        (see shapeField); the model is cut along it, the frame follows it
  */
-export function processImage(P, rgba, nx, ny, progress = () => {}, mask = null) {
-  if (mask) {
-    mask = mask.slice();
-    fillDiagonals(mask, nx, ny);
-  }
+export function processImage(P, rgba, nx, ny, progress = () => {}, shape = null) {
+  const pitch0 = P.pixel;
+  let bp = Math.max(0, Math.round(P.border / pitch0));
+  if (shape && bp > 0 && bp < 3) bp = 3; // the shape and the frame's outer edge never share a cell
+  const NX = nx + 2 * bp;
+  const NY = ny + 2 * bp;
+  const NN = NX * NY;
+  const field = shape ? shapeField(shape, nx, ny, bp, NX, NY) : null;
+  const mask = field ? field.imgMask : null;
   const N = nx * ny;
   const pitch = P.pixel;
   const lv = makeLevels(P.firstLayer, P.layer);
@@ -278,15 +330,13 @@ export function processImage(P, rgba, nx, ny, progress = () => {}, mask = null) 
   if (rad >= 1) for (let k = 0; k < 3; k++) boxBlur(solC[k], nx, ny, rad, 1);
 
   // ---------- 4. stack + quantize ----------
-  const bp = Math.max(0, Math.round(P.border / pitch));
-  const NX = nx + 2 * bp;
-  const NY = ny + 2 * bp;
-  const NN = NX * NY;
   const order = (ORDERS.includes(P.order) ? P.order : 'CMY').split('').map((ch) => LETTER_TO_BODY[ch]);
   // every body is a list of interval layers per pixel; colors use one, white uses two
   // (flat base on the light side + relief on the viewing side)
   const mk = () => ({ bot: new Uint16Array(NN), top: new Uint16Array(NN) });
   const L = [[mk()], [mk()], [mk()], [mk(), mk()]];
+  // content of the outer piece of cells the shape cuts (only the frame, white)
+  const Wout = field && bp > 0 ? mk() : null;
 
   // light-side white base: constant, snapped to the layer grid
   const kb = Math.max(0, Math.round(lv.u(Math.max(0, TP.wBase || 0))));
@@ -388,22 +438,13 @@ export function processImage(P, rgba, nx, ny, progress = () => {}, mask = null) 
     if (!changed) break;
   }
   const frameK = kT; // the frame is exactly the maximum thickness
-  if (bp > 0 && mask) {
-    // the frame follows the shape: everything within `border` of it (Euclidean offset)
-    const inside = new Uint8Array(NN);
-    for (let y = 0; y < ny; y++) for (let x = 0; x < nx; x++) if (mask[y * nx + x]) inside[(y + bp) * NX + x + bp] = 1;
-    const D = distanceSq(inside, NX, NY);
-    const r2 = (bp + 0.25) * (bp + 0.25);
-    const solid = inside.slice();
+  if (field) {
+    // the frame follows the vector outline: cells of the frame band, and the outer part of
+    // cells the shape cuts
     for (let g = 0; g < NN; g++) {
-      if (inside[g] || D[g] > r2) continue;
-      solid[g] = 1;
-      W0.bot[g] = 0;
-      W0.top[g] = frameK;
-    }
-    for (const g of fillDiagonals(solid, NX, NY)) {
-      W0.bot[g] = 0;
-      W0.top[g] = frameK;
+      const t = field.ctype[g];
+      if (t === 2 || t === 4) { W0.bot[g] = 0; W0.top[g] = frameK; }
+      else if (t === 3 && Wout) { Wout.bot[g] = 0; Wout.top[g] = frameK; }
     }
   } else if (bp > 0) {
     for (let y = 0; y < NY; y++) {
@@ -428,11 +469,13 @@ export function processImage(P, rgba, nx, ny, progress = () => {}, mask = null) 
   const layerCount = [0, 0, 0, 0];
   for (let g = 0; g < NN; g++) {
     let o0 = 0, o1 = 0, o2 = 0;
+    const wIn = field ? field.inFrac[g] : 1;
+    if (Wout && Wout.top[g] > Wout.bot[g]) vol[3] += (zLv[Wout.top[g]] - zLv[Wout.bot[g]]) * (1 - wIn);
     for (let b = 0; b < 4; b++) {
       for (const iv of L[b]) {
         const t = zLv[iv.top[g]] - zLv[iv.bot[g]];
         if (t <= 0) continue;
-        vol[b] += t;
+        vol[b] += t * wIn;
         o0 += alpha[b][0] * t;
         o1 += alpha[b][1] * t;
         o2 += alpha[b][2] * t;
@@ -462,7 +505,7 @@ export function processImage(P, rgba, nx, ny, progress = () => {}, mask = null) 
   for (let y = 0; y < ny; y++) {
     orig.set(adjusted.subarray(y * nx * 4, (y + 1) * nx * 4), ((y + bp) * NX + bp) * 4);
   }
-  if (mask) {
+  if (field) {
     // frame cells that fall inside the image area but outside the shape
     for (let g = 0; g < NN; g++) {
       if (trans[g * 4 + 3] && !orig[g * 4 + 3]) {
@@ -477,11 +520,15 @@ export function processImage(P, rgba, nx, ny, progress = () => {}, mask = null) 
     nx, ny, NX, NY, bp, pitch,
     zLv,
     bodies: L, // bodies[b] = [{ bot, top }, ...] interval layers per pixel
+    // cells cut by the outline: which field splits them, and the outer piece's content
+    cut: field ? { type: field.cutType, phiIn: field.phiIn, phiOut: field.phiOut } : null,
+    bodiesOut: [[], [], [], Wout ? [Wout] : []],
     trans,
     orig,
     stats: {
-      widthMM: NX * pitch,
-      heightMM: NY * pitch,
+      // with an outline the solid stops half a cell inside the grid on every side
+      widthMM: (field ? NX - 1 : NX) * pitch,
+      heightMM: (field ? NY - 1 : NY) * pitch,
       thicknessMM: zLv[Kmax],
       layers: Kmax,
       volumeMM3: vol.map((v) => v * area),

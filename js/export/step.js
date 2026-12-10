@@ -1,6 +1,7 @@
 // STEP AP214, faceted B-rep (one FACETED_BREP per filament body, colored with STYLED_ITEMs).
 // Faces are the planar polygons from the mesher (pixel quads and zipper walls), each on
-// one of a small set of shared axis-aligned planes.
+// one of a small set of shared axis-aligned planes, plus vertical planes of any direction
+// for the walls along a shaped outline.
 
 import { TextChunks, num as num0 } from './text.js';
 import { hexToRgb } from '../core/color.js';
@@ -74,6 +75,24 @@ export function toSTEP(parts, title = 'CMYWlitho', { merge = true } = {}) {
     return p;
   }
 
+  // plane of any direction (unit normal n, n·x = d), outward normal as axis
+  function generalPlane(F) {
+    let p = planeCache.get(F.key);
+    if (p) return p;
+    const [x, y, z] = F.n;
+    // reference direction: world z projected onto the plane (x for near-horizontal planes)
+    let r = Math.abs(z) < 0.9 ? [-z * x, -z * y, 1 - z * z] : [1 - x * x, -x * y, -x * z];
+    const rl = Math.hypot(r[0], r[1], r[2]);
+    r = r.map((c) => c / rl);
+    const pt = E(`CARTESIAN_POINT('',(${num(x * F.d)},${num(y * F.d)},${num(z * F.d)}))`);
+    const a = E(`DIRECTION('',(${num(x)},${num(y)},${num(z)}))`);
+    const b = E(`DIRECTION('',(${num(r[0])},${num(r[1])},${num(r[2])}))`);
+    const ax = E(`AXIS2_PLACEMENT_3D('',#${pt},#${a},#${b})`);
+    p = E(`PLANE('',#${ax})`);
+    planeCache.set(F.key, p);
+    return p;
+  }
+
   const breps = [];
   for (const part of parts) {
     const { positions: v, polys } = part.mesh;
@@ -84,7 +103,7 @@ export function toSTEP(parts, title = 'CMYWlitho', { merge = true } = {}) {
     for (const F of merge ? mergePlanar(v, polys) : rawFaces(v, polys)) {
       const bounds = [E(`FACE_OUTER_BOUND('',#${loopOf(F.outer)},.T.)`)];
       for (const H of F.holes) bounds.push(E(`FACE_BOUND('',#${loopOf(H)},.T.)`));
-      faces.push(E(`FACE_SURFACE('',(${bounds.map((x) => '#' + x).join(',')}),#${plane(F.axis, F.sign, F.off)},.T.)`));
+      faces.push(E(`FACE_SURFACE('',(${bounds.map((x) => '#' + x).join(',')}),#${F.general ? generalPlane(F) : plane(F.axis, F.sign, F.off)},.T.)`));
     }
     const shell = E(`CLOSED_SHELL('',(${faces.map((f) => '#' + f).join(',')}))`);
     const brep = E(`FACETED_BREP('${part.name}',#${shell})`);
@@ -126,7 +145,12 @@ function rawFaces(v, polys) {
     }
     const ab = [Math.abs(nx), Math.abs(ny), Math.abs(nz)];
     const axis = ab[0] >= ab[1] && ab[0] >= ab[2] ? 0 : ab[1] >= ab[2] ? 1 : 2;
-    out.push({ axis, sign: [nx, ny, nz][axis] >= 0, off: v[idx[s] * 3 + axis], outer: Array.from(idx.subarray(s, e)), holes: [] });
+    const len = Math.hypot(nx, ny, nz) || 1;
+    const n = [nx / len, ny / len, nz / len];
+    const general = Math.max(...n.map(Math.abs)) < 0.999999;
+    const p = idx[s] * 3;
+    const d = n[0] * v[p] + n[1] * v[p + 1] + n[2] * v[p + 2];
+    out.push({ axis, sign: [nx, ny, nz][axis] >= 0, off: v[idx[s] * 3 + axis], general, n, d, key: `r${f}`, outer: Array.from(idx.subarray(s, e)), holes: [] });
   }
   return out;
 }

@@ -1,8 +1,7 @@
-// Photo editor: rotate / flip, crop to a rectangle or a shape (polygons with rounded
-// corners, heart, arch, an uploaded SVG, or the image's own transparency), and filters.
-// The editor works on a small preview; renderEdited() produces the full-size result.
-
-import { filterImage, toRGBA, FILTER_DEFAULTS, FILTER_PRESETS } from './core/filters.js';
+// Border settings: rotate / flip, crop box, outline shape (polygons with rounded corners,
+// heart, arch, an uploaded SVG, or the image's own transparency), border width and
+// thickness. The outline stays a vector: renderEdited() returns a painter that draws it at
+// any resolution, and the pipeline cuts the model along it.
 
 // ------------------------------------------------------------------ shapes
 const star = (() => {
@@ -82,14 +81,20 @@ function drawTransformed(ctx, src, s) {
   ctx.drawImage(src, -src.width / 2, -src.height / 2);
 }
 
-function fillMask(ctx, s, w, h, alphaFrom) {
+function fillMask(ctx, s, x, y, w, h, alphaFrom) {
   ctx.fillStyle = '#000';
-  if (s.shape === 'svg' && s.svg) ctx.drawImage(s.svg.img, 0, 0, w, h);
-  else if (s.shape === 'alpha' && alphaFrom) ctx.drawImage(alphaFrom, 0, 0, w, h);
-  else ctx.fill(shapePath(s.shape, 0, 0, w, h, s.round));
+  if (s.shape === 'svg' && s.svg) ctx.drawImage(s.svg.img, x, y, w, h);
+  else if (s.shape === 'alpha' && alphaFrom) ctx.drawImage(alphaFrom, x, y, w, h);
+  else ctx.fill(shapePath(s.shape, x, y, w, h, s.round));
 }
 
-/** Full-resolution edited image and its shape mask (null for a plain rectangle). */
+/** Whether the outline is anything but the plain crop rectangle. */
+export const isShaped = (s) => s.shape !== 'rect' || s.round > 0;
+
+/**
+ * Full-resolution edited (rotated, flipped, cropped) image, and a painter that fills the
+ * outline into any rectangle (null for a plain rectangle).
+ */
 export function renderEdited(src, s, maxSide = 2400) {
   const [RW, RH] = rotDims(src, s.rot);
   const cx = s.crop.x * RW, cy = s.crop.y * RH, cw = s.crop.w * RW, ch = s.crop.h * RH;
@@ -101,14 +106,9 @@ export function renderEdited(src, s, maxSide = 2400) {
   g.imageSmoothingQuality = 'high';
   g.setTransform(k, 0, 0, k, -cx * k, -cy * k);
   drawTransformed(g, src, s);
-  let mask = null;
-  if (s.shape !== 'rect' || s.round > 0) {
-    mask = document.createElement('canvas');
-    mask.width = canvas.width;
-    mask.height = canvas.height;
-    fillMask(mask.getContext('2d'), s, mask.width, mask.height, canvas);
-  }
-  return { canvas, mask };
+  const st = { ...s };
+  const paint = isShaped(s) ? (ctx, x, y, w, h) => fillMask(ctx, st, x, y, w, h, canvas) : null;
+  return { canvas, paint };
 }
 
 /** Read an SVG file into an image usable as a mask (stretched to the crop box). */
@@ -141,17 +141,7 @@ export async function loadSvgMask(file) {
   return { img, ar: vb[2] / vb[3], name: file.name };
 }
 
-// ------------------------------------------------------------------ editor UI
-const FILTER_FIELDS = [
-  { key: 'brightness', label: '밝기', min: -0.5, max: 0.5, step: 0.01 },
-  { key: 'contrast', label: '대비', min: 0.4, max: 2, step: 0.01 },
-  { key: 'saturation', label: '채도', min: 0, max: 2.5, step: 0.01 },
-  { key: 'gamma', label: '감마', min: 0.4, max: 2.5, step: 0.01 },
-  { key: 'hue', label: '색조', min: -180, max: 180, step: 1, unit: '°' },
-  { key: 'warmth', label: '색온도', min: -1, max: 1, step: 0.01 },
-  { key: 'sharpen', label: '선명도', min: 0, max: 2, step: 0.05 },
-];
-
+// ------------------------------------------------------------------ dialog UI
 const ASPECTS = [
   { id: 'free', name: '자유' },
   { id: 'shape', name: '도형' },
@@ -185,7 +175,6 @@ const icon = (id) => {
   s.append(u);
   return s;
 };
-const decimals = (step) => (String(step).split('.')[1] || '').length;
 
 function shapeIcon(id) {
   const c = document.createElement('canvas');
@@ -193,12 +182,31 @@ function shapeIcon(id) {
   const g = c.getContext('2d');
   const s = SHAPE[id];
   g.fillStyle = '#f4f1e8';
-  if (s.poly || s.d) {
-    const ar = s.ar || 1;
-    const w = ar >= 1 ? 44 : 44 * ar, hh = ar >= 1 ? 44 / ar : 44;
-    g.fill(shapePath(id, 32 - w / 2, 32 - hh / 2, w, hh, 0));
-  }
+  const ar = s.ar || 1;
+  const w = ar >= 1 ? 44 : 44 * ar, hh = ar >= 1 ? 44 / ar : 44;
+  g.fill(shapePath(id, 32 - w / 2, 32 - hh / 2, w, hh, 0));
   return c;
+}
+
+/** Number field with a slider; `get`/`set` read and write the value. */
+function numField(id, label, unit, min, max, step, hint, get, set) {
+  const d = (String(step).split('.')[1] || '').length;
+  const range = h('input', { type: 'range', min, max, step, 'aria-label': label });
+  const num = h('input', { type: 'number', id, min, max, step, inputmode: 'decimal' });
+  const put = (v, user) => {
+    if (!Number.isFinite(v)) v = get();
+    v = Math.max(min, Math.min(max * 4, v));
+    range.value = v;
+    num.value = v.toFixed(d);
+    if (user) set(v);
+  };
+  range.addEventListener('input', () => put(+range.value, true));
+  num.addEventListener('change', () => put(parseFloat(num.value), true));
+  const el = h('div', { class: 'field' },
+    h('div', { class: 'field__row' }, h('label', { class: 'field__label', for: id }, label), h('span', { class: 'num' }, num, unit ? h('em', {}, unit) : null)),
+    range,
+    hint ? h('span', { class: 'field__hint' }, hint) : null);
+  return { el, sync: () => put(get(), false) };
 }
 
 export class Editor {
@@ -208,13 +216,9 @@ export class Editor {
   }
 
   build() {
-    const tabs = h('div', { class: 'seg', role: 'tablist', 'aria-label': '편집 메뉴' },
-      h('button', { type: 'button', role: 'tab', 'aria-selected': 'true', 'data-tab': 'crop' }, icon('i-crop'), '자르기 · 모양'),
-      h('button', { type: 'button', role: 'tab', 'aria-selected': 'false', 'data-tab': 'filter' }, icon('i-sliders'), '필터'));
     this.canvas = h('canvas', { class: 'editor__canvas', tabindex: '0', 'aria-label': '자르기 영역. 드래그로 이동·크기 조절, 화살표 키로 이동' });
     this.stage = h('div', { class: 'editor__stage' }, this.canvas);
 
-    // crop panel
     this.shapeBtns = {};
     const shapeGrid = h('div', { class: 'shape-grid' }, SHAPES.map((s) => {
       let face;
@@ -229,21 +233,15 @@ export class Editor {
     this.svgInput.addEventListener('change', () => this.onSvg(this.svgInput.files[0]));
     this.svgNote = h('span', { class: 'field__hint' });
 
-    this.roundRange = h('input', { type: 'range', min: 0, max: 100, step: 1, 'aria-label': '둥근 모서리' });
-    this.roundNum = h('input', { type: 'number', min: 0, max: 100, step: 1, id: 'ed-round', inputmode: 'numeric' });
-    const setRound = (v) => {
-      v = Math.max(0, Math.min(100, Number.isFinite(v) ? v : 0));
-      this.s.round = v / 100;
-      this.roundRange.value = this.roundNum.value = String(Math.round(v));
-      this.draw();
-    };
-    this.roundRange.addEventListener('input', () => setRound(+this.roundRange.value));
-    this.roundNum.addEventListener('change', () => setRound(parseFloat(this.roundNum.value)));
-    this.roundField = h('div', { class: 'field' },
-      h('div', { class: 'field__row' }, h('label', { class: 'field__label', for: 'ed-round' }, '둥근 모서리'),
-        h('span', { class: 'num' }, this.roundNum, h('em', {}, '%'))),
-      this.roundRange,
-      h('span', { class: 'field__hint' }, '100%면 꼭짓점이 최대로 둥글어집니다. 사각형을 1:1로 두고 100%로 하면 원이 됩니다.'));
+    this.roundF = numField('ed-round', '둥근 모서리', '%', 0, 100, 1,
+      '100%면 꼭짓점이 최대로 둥글어집니다. 사각형을 1:1로 두고 100%로 하면 원이 됩니다.',
+      () => Math.round((this.s.round || 0) * 100), (v) => { this.s.round = Math.min(100, v) / 100; this.draw(); });
+    this.borderF = numField('ed-border', '테두리 폭', 'mm', 0, 20, 0.5,
+      '모양을 따라 이 폭만큼 둘러집니다. 0이면 테두리 없이 모양 그대로 출력합니다.',
+      () => this.o.border, (v) => { this.o.border = v; this.draw(); });
+    this.totalF = numField('ed-total', '테두리 두께 (= 최대 두께)', 'mm', 1, 10, 0.1,
+      '테두리가 이 두께가 되고, 어떤 픽셀도 이보다 두꺼워지지 않습니다.',
+      () => this.o.total, (v) => { this.o.total = v; });
 
     this.aspectBtns = {};
     const aspects = h('div', { class: 'chips chips--wrap' }, ASPECTS.map((a) => {
@@ -256,80 +254,38 @@ export class Editor {
       h('button', { type: 'button', class: 'btn btn--small', 'aria-label': '오른쪽으로 회전', title: '오른쪽으로 회전', onclick: () => this.rotate(1) }, icon('i-rot-r')),
       h('button', { type: 'button', class: 'btn btn--small', 'aria-label': '좌우 반전', title: '좌우 반전', onclick: () => this.flip('x') }, icon('i-flip-h')),
       h('button', { type: 'button', class: 'btn btn--small', 'aria-label': '상하 반전', title: '상하 반전', onclick: () => this.flip('y') }, icon('i-flip-v')),
-      h('button', { type: 'button', class: 'btn btn--small', onclick: () => this.resetCrop() }, icon('i-reset'), '자르기 초기화'));
-    this.cropPanel = h('div', { class: 'editor__panel', 'data-panel': 'crop' },
-      h('h4', {}, '모양'), shapeGrid, this.svgInput, this.svgNote, this.roundField,
-      h('h4', {}, '비율'), aspects,
+      h('button', { type: 'button', class: 'btn btn--small', onclick: () => this.resetCrop() }, icon('i-reset'), '초기화'));
+    this.panel = h('div', { class: 'editor__panel' },
+      h('h4', {}, '모양'), shapeGrid, this.svgInput, this.svgNote, this.roundF.el,
+      h('h4', {}, '테두리'), this.borderF.el, this.totalF.el,
+      h('h4', {}, '자르기 비율'), aspects,
       h('h4', {}, '회전 · 반전'), tools,
-      h('p', { class: 'field__hint' }, '모양 밖은 출력되지 않고, 테두리는 모양을 따라 둘러집니다.'));
-
-    // filter panel
-    this.presetBtns = [];
-    const presets = h('div', { class: 'preset-grid' }, FILTER_PRESETS.map((p) => {
-      const c = h('canvas', { width: 96, height: 72 });
-      const b = h('button', { type: 'button', class: 'preset-btn', 'aria-pressed': 'false', onclick: () => this.applyPreset(p) }, c, h('span', {}, p.name));
-      this.presetBtns.push({ p, b, c });
-      return b;
-    }));
-    this.fctl = {};
-    const sliders = FILTER_FIELDS.map((f) => {
-      const d = decimals(f.step);
-      const id = 'ed-' + f.key;
-      const range = h('input', { type: 'range', min: f.min, max: f.max, step: f.step, 'aria-label': f.label });
-      const num = h('input', { type: 'number', id, min: f.min, max: f.max, step: f.step, inputmode: 'decimal' });
-      const set = (v) => {
-        if (!Number.isFinite(v)) v = this.f[f.key];
-        v = Math.max(f.min, Math.min(f.max, v));
-        this.f[f.key] = v;
-        range.value = v;
-        num.value = v.toFixed(d);
-        this.markPreset();
-        this.refilter();
-      };
-      range.addEventListener('input', () => set(+range.value));
-      num.addEventListener('change', () => set(parseFloat(num.value)));
-      range.addEventListener('dblclick', () => set(FILTER_DEFAULTS[f.key]));
-      this.fctl[f.key] = { range, num, d };
-      return h('div', { class: 'field' },
-        h('div', { class: 'field__row' }, h('label', { class: 'field__label', for: id }, f.label), h('span', { class: 'num' }, num, f.unit ? h('em', {}, f.unit) : null)),
-        range);
-    });
-    this.filterPanel = h('div', { class: 'editor__panel', 'data-panel': 'filter', hidden: true },
-      h('h4', {}, '프리셋'), presets,
-      h('h4', {}, '조절'), ...sliders,
-      h('p', { class: 'field__hint' }, '슬라이더를 더블클릭하면 기본값으로 돌아갑니다.'),
-      h('button', { type: 'button', class: 'btn btn--small', onclick: () => this.applyPreset(FILTER_PRESETS[0]) }, icon('i-reset'), '필터 초기화'));
+      h('p', { class: 'field__hint' }, '외곽선은 벡터 그대로 잘립니다. 모양 밖은 출력되지 않고, 테두리가 모양을 따라 둘러집니다.'));
 
     this.info = h('span', { class: 'editor__info' });
-    this.dlg = h('dialog', { class: 'editor', 'aria-label': '사진 편집' },
+    this.dlg = h('dialog', { class: 'editor', 'aria-label': '테두리 설정' },
       h('div', { class: 'editor__head' },
-        h('strong', {}, '사진 편집'), tabs,
+        icon('i-frame'), h('strong', {}, '테두리 설정'),
         h('button', { type: 'button', class: 'btn btn--ghost btn--small editor__x', 'aria-label': '닫기', onclick: () => this.close(false) }, '✕')),
-      h('div', { class: 'editor__body' }, this.stage, h('div', { class: 'editor__side' }, this.cropPanel, this.filterPanel)),
+      h('div', { class: 'editor__body' }, this.stage, h('div', { class: 'editor__side' }, this.panel)),
       h('div', { class: 'editor__foot' }, this.info,
         h('button', { type: 'button', class: 'btn btn--small', onclick: () => this.close(false) }, '취소'),
         h('button', { type: 'button', class: 'btn btn--primary btn--small', onclick: () => this.close(true) }, '적용')));
     document.body.append(this.dlg);
-
-    tabs.addEventListener('click', (e) => {
-      const b = e.target.closest('[data-tab]');
-      if (!b) return;
-      tabs.querySelectorAll('[data-tab]').forEach((x) => x.setAttribute('aria-selected', String(x === b)));
-      this.cropPanel.hidden = b.dataset.tab !== 'crop';
-      this.filterPanel.hidden = b.dataset.tab !== 'filter';
-      this.draw();
-    });
     this.dlg.addEventListener('cancel', (e) => { e.preventDefault(); this.close(false); });
     new ResizeObserver(() => this.resize()).observe(this.stage);
     this.setupPointer();
   }
 
-  /** @returns {Promise<{state, filters} | null>} */
-  open(source, state, filters) {
+  /**
+   * @param {object} opts  { border, total, width } (mm; width includes the border)
+   * @returns {Promise<{state, border, total} | null>}
+   */
+  open(source, state, opts) {
     if (!this.dlg) this.build();
     this.src = source;
     this.s = { ...state, crop: { ...state.crop } };
-    this.f = { ...FILTER_DEFAULTS, ...filters };
+    this.o = { border: opts.border, total: opts.total, width: opts.width };
     this.rebuildBase();
     this.syncControls();
     this.dlg.showModal();
@@ -342,10 +298,9 @@ export class Editor {
     this.dlg.close();
     const r = this.resolve;
     this.resolve = null;
-    if (r) r(ok ? { state: this.s, filters: { ...this.f } } : null);
+    if (r) r(ok ? { state: this.s, border: this.o.border, total: this.o.total } : null);
   }
 
-  // ---------------------------------------------------------------- preview images
   rebuildBase() {
     const [RW, RH] = rotDims(this.src, this.s.rot);
     this.RW = RW;
@@ -359,83 +314,23 @@ export class Editor {
     g.scale(k, k);
     drawTransformed(g, this.src, this.s);
     this.base = c;
-    this.baseData = g.getImageData(0, 0, c.width, c.height);
+    const d = g.getImageData(0, 0, c.width, c.height).data;
     let alpha = false;
-    const d = this.baseData.data;
     for (let i = 3; i < d.length; i += 4 * 7) if (d[i] < 250) { alpha = true; break; }
     this.hasAlpha = alpha;
-    this.filt = document.createElement('canvas');
-    this.filt.width = c.width;
-    this.filt.height = c.height;
-    // small copy for preset thumbnails
-    const t = document.createElement('canvas');
-    const tk = Math.min(1, 160 / Math.max(c.width, c.height));
-    t.width = Math.max(1, Math.round(c.width * tk));
-    t.height = Math.max(1, Math.round(c.height * tk));
-    t.getContext('2d').drawImage(c, 0, 0, t.width, t.height);
-    this.tiny = t.getContext('2d').getImageData(0, 0, t.width, t.height);
-    this.refilter(true);
-    this.drawPresets();
   }
 
-  refilter(now = false) {
-    if (this.fRaf) cancelAnimationFrame(this.fRaf);
-    const run = () => {
-      this.fRaf = 0;
-      const { width: w, height: hh } = this.baseData;
-      const out = toRGBA(filterImage(this.baseData.data, w, hh, this.f), this.baseData.data);
-      this.filt.getContext('2d').putImageData(new ImageData(out, w, hh), 0, 0);
-      this.draw();
-    };
-    if (now) run();
-    else this.fRaf = requestAnimationFrame(run);
-  }
-
-  drawPresets() {
-    const { width: w, height: hh, data } = this.tiny;
-    for (const { p, c } of this.presetBtns) {
-      const out = toRGBA(filterImage(data, w, hh, { ...FILTER_DEFAULTS, ...p.v }), data);
-      const tmp = document.createElement('canvas');
-      tmp.width = w;
-      tmp.height = hh;
-      tmp.getContext('2d').putImageData(new ImageData(out, w, hh), 0, 0);
-      const g = c.getContext('2d');
-      g.clearRect(0, 0, c.width, c.height);
-      const k = Math.max(c.width / w, c.height / hh);
-      g.drawImage(tmp, (c.width - w * k) / 2, (c.height - hh * k) / 2, w * k, hh * k);
-    }
-  }
-
-  // ---------------------------------------------------------------- controls
   syncControls() {
     for (const s of SHAPES) this.shapeBtns[s.id].setAttribute('aria-pressed', String(s.id === this.s.shape));
     this.shapeBtns.alpha.disabled = !this.hasAlpha && this.s.shape !== 'alpha';
     this.shapeBtns.alpha.title = this.hasAlpha ? '이미지의 투명한 부분을 잘라냅니다' : '투명 배경이 있는 이미지(PNG 등)에서 쓸 수 있습니다';
     this.svgNote.textContent = this.s.shape === 'svg' && this.s.svg ? `${this.s.svg.name} · 채워진(불투명한) 영역이 모양이 됩니다.` : '';
-    this.roundField.hidden = !roundable(this.s.shape);
-    this.roundRange.value = this.roundNum.value = String(Math.round((this.s.round || 0) * 100));
+    this.roundF.el.hidden = !roundable(this.s.shape);
+    this.roundF.sync();
+    this.borderF.sync();
+    this.totalF.sync();
     for (const a of ASPECTS) this.aspectBtns[a.id].setAttribute('aria-pressed', String(a.id === this.s.aspect));
     this.aspectBtns.shape.disabled = !this.shapeRatio();
-    for (const f of FILTER_FIELDS) {
-      const c = this.fctl[f.key];
-      c.range.value = this.f[f.key];
-      c.num.value = Number(this.f[f.key]).toFixed(c.d);
-    }
-    this.markPreset();
-  }
-
-  markPreset() {
-    for (const { p, b } of this.presetBtns) {
-      const v = { ...FILTER_DEFAULTS, ...p.v };
-      const on = FILTER_FIELDS.every((f) => Math.abs(v[f.key] - this.f[f.key]) < 1e-6);
-      b.setAttribute('aria-pressed', String(on));
-    }
-  }
-
-  applyPreset(p) {
-    this.f = { ...FILTER_DEFAULTS, ...p.v };
-    this.syncControls();
-    this.refilter();
   }
 
   shapeRatio() {
@@ -542,9 +437,18 @@ export class Editor {
     this.draw();
   }
 
+  /** css px of the border around the crop box, keeping room for it on the stage */
+  borderCss(vs) {
+    const inner = Math.max(1, this.o.width - 2 * this.o.border);
+    return (this.o.border / inner) * this.s.crop.w * this.RW * vs;
+  }
+
   view() {
     const pad = 22;
-    const vs = Math.min((this.cssW - 2 * pad) / this.RW, (this.cssH - 2 * pad) / this.RH);
+    const cw = this.s.crop.w * this.RW;
+    const frac = this.o.border / Math.max(1, this.o.width - 2 * this.o.border); // border per crop width
+    const bImg = frac * cw; // border in image px
+    const vs = Math.min((this.cssW - 2 * pad) / (this.RW + 2 * bImg), (this.cssH - 2 * pad) / (this.RH + 2 * bImg));
     const vw = this.RW * vs, vh = this.RH * vs;
     return { vs, vx: (this.cssW - vw) / 2, vy: (this.cssH - vh) / 2, vw, vh };
   }
@@ -564,12 +468,39 @@ export class Editor {
     });
   }
 
+  /** fill the outline grown by b (css px) into ctx at the crop box */
+  fillGrown(ctx, cr, b, alphaSrc) {
+    const s = this.s;
+    if (b <= 0) { fillMask(ctx, s, cr.x, cr.y, cr.w, cr.h, alphaSrc); return; }
+    if (s.shape === 'rect' && !(s.round > 0)) {
+      ctx.fillRect(cr.x - b, cr.y - b, cr.w + 2 * b, cr.h + 2 * b);
+      return;
+    }
+    if (SHAPE[s.shape] && (SHAPE[s.shape].poly || SHAPE[s.shape].d)) {
+      const p = shapePath(s.shape, cr.x, cr.y, cr.w, cr.h, s.round);
+      ctx.fill(p);
+      ctx.lineWidth = 2 * b;
+      ctx.lineJoin = 'round';
+      ctx.strokeStyle = ctx.fillStyle;
+      ctx.stroke(p);
+      return;
+    }
+    // svg / alpha: union of shifted copies approximates the offset
+    for (const r of [b, b * 0.5]) {
+      for (let a = 0; a < 32; a++) {
+        const dx = Math.cos((a / 32) * Math.PI * 2) * r, dy = Math.sin((a / 32) * Math.PI * 2) * r;
+        fillMask(ctx, s, cr.x + dx, cr.y + dy, cr.w, cr.h, alphaSrc);
+      }
+    }
+    fillMask(ctx, s, cr.x, cr.y, cr.w, cr.h, alphaSrc);
+  }
+
   paint() {
     const g = this.canvas.getContext('2d');
     const { dpr } = this;
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
     g.clearRect(0, 0, this.cssW, this.cssH);
-    const { vx, vy, vw, vh } = this.view();
+    const { vs, vx, vy, vw, vh } = this.view();
     // checkerboard under the image (transparency)
     g.save();
     g.beginPath();
@@ -581,20 +512,10 @@ export class Editor {
     for (let y = 0; y < vh; y += 12) for (let x = ((y / 12) % 2) * 12; x < vw; x += 24) g.fillRect(vx + x, vy + y, 12, 12);
     g.restore();
     g.imageSmoothingQuality = 'high';
-    g.drawImage(this.filt, vx, vy, vw, vh);
+    g.drawImage(this.base, vx, vy, vw, vh);
 
     const cr = this.cropCss();
-    const cropMode = !this.cropPanel.hidden;
-    // dim everything outside the shape
-    const o = this.dim || (this.dim = document.createElement('canvas'));
-    o.width = this.canvas.width;
-    o.height = this.canvas.height;
-    const og = o.getContext('2d');
-    og.setTransform(dpr, 0, 0, dpr, 0, 0);
-    og.fillStyle = cropMode ? 'rgba(10, 11, 14, 0.72)' : 'rgba(10, 11, 14, 0.88)';
-    og.fillRect(0, 0, this.cssW, this.cssH);
-    og.globalCompositeOperation = 'destination-out';
-    og.translate(cr.x, cr.y);
+    const b = this.borderCss(vs);
     let alphaSrc = null;
     if (this.s.shape === 'alpha') {
       alphaSrc = document.createElement('canvas');
@@ -604,43 +525,66 @@ export class Editor {
       alphaSrc.height = Math.max(1, Math.round(c.h * bh));
       alphaSrc.getContext('2d').drawImage(this.base, -c.x * bw, -c.y * bh);
     }
-    fillMask(og, this.s, cr.w, cr.h, alphaSrc);
-    g.setTransform(1, 0, 0, 1, 0, 0);
-    g.drawImage(o, 0, 0);
-    g.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-    if (cropMode) {
-      // crop box, thirds, shape outline, handles
-      g.strokeStyle = 'rgba(244, 241, 232, 0.35)';
-      g.lineWidth = 1;
-      g.beginPath();
-      for (let i = 1; i < 3; i++) {
-        g.moveTo(cr.x + (cr.w * i) / 3, cr.y);
-        g.lineTo(cr.x + (cr.w * i) / 3, cr.y + cr.h);
-        g.moveTo(cr.x, cr.y + (cr.h * i) / 3);
-        g.lineTo(cr.x + cr.w, cr.y + (cr.h * i) / 3);
-      }
-      g.stroke();
-      g.setLineDash([5, 4]);
-      g.strokeStyle = 'rgba(244, 241, 232, 0.8)';
-      g.strokeRect(cr.x + 0.5, cr.y + 0.5, cr.w - 1, cr.h - 1);
-      g.setLineDash([]);
-      if (this.s.shape !== 'svg' && this.s.shape !== 'alpha' && (this.s.shape !== 'rect' || this.s.round > 0)) {
-        g.strokeStyle = '#fff3dc';
-        g.lineWidth = 1.5;
-        g.stroke(shapePath(this.s.shape, cr.x, cr.y, cr.w, cr.h, this.s.round));
-      }
-      g.fillStyle = '#fff3dc';
-      for (const [hx, hy] of this.handlePoints(cr)) {
-        g.beginPath();
-        g.arc(hx, hy, 5.5, 0, Math.PI * 2);
-        g.fill();
-      }
+    const layer = (fn) => {
+      const o = document.createElement('canvas');
+      o.width = this.canvas.width;
+      o.height = this.canvas.height;
+      const og = o.getContext('2d');
+      og.setTransform(dpr, 0, 0, dpr, 0, 0);
+      fn(og);
+      g.setTransform(1, 0, 0, 1, 0, 0);
+      g.drawImage(o, 0, 0);
+      g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    };
+    // dim everything outside the outline + border
+    layer((og) => {
+      og.fillStyle = 'rgba(10, 11, 14, 0.78)';
+      og.fillRect(0, 0, this.cssW, this.cssH);
+      og.globalCompositeOperation = 'destination-out';
+      og.fillStyle = '#000';
+      this.fillGrown(og, cr, b, alphaSrc);
+    });
+    // the border band, drawn as white filament
+    if (b > 0) {
+      layer((og) => {
+        og.fillStyle = '#e9e4d8';
+        this.fillGrown(og, cr, b, alphaSrc);
+        og.globalCompositeOperation = 'destination-out';
+        fillMask(og, this.s, cr.x, cr.y, cr.w, cr.h, alphaSrc);
+      });
     }
-    const c = this.s.crop;
-    const pw = Math.round(c.w * this.RW), ph = Math.round(c.h * this.RH);
+
+    // crop box, thirds, outline, handles
+    g.strokeStyle = 'rgba(244, 241, 232, 0.35)';
+    g.lineWidth = 1;
+    g.beginPath();
+    for (let i = 1; i < 3; i++) {
+      g.moveTo(cr.x + (cr.w * i) / 3, cr.y);
+      g.lineTo(cr.x + (cr.w * i) / 3, cr.y + cr.h);
+      g.moveTo(cr.x, cr.y + (cr.h * i) / 3);
+      g.lineTo(cr.x + cr.w, cr.y + (cr.h * i) / 3);
+    }
+    g.stroke();
+    g.setLineDash([5, 4]);
+    g.strokeStyle = 'rgba(244, 241, 232, 0.8)';
+    g.strokeRect(cr.x + 0.5, cr.y + 0.5, cr.w - 1, cr.h - 1);
+    g.setLineDash([]);
+    if (this.s.shape !== 'svg' && this.s.shape !== 'alpha' && isShaped(this.s)) {
+      g.strokeStyle = '#fff3dc';
+      g.lineWidth = 1.5;
+      g.stroke(shapePath(this.s.shape, cr.x, cr.y, cr.w, cr.h, this.s.round));
+    }
+    g.fillStyle = '#fff3dc';
+    for (const [hx, hy] of this.handlePoints(cr)) {
+      g.beginPath();
+      g.arc(hx, hy, 5.5, 0, Math.PI * 2);
+      g.fill();
+    }
     const shapeName = this.s.shape === 'svg' && this.s.svg ? this.s.svg.name : SHAPE[this.s.shape].name;
-    this.info.textContent = `${pw} × ${ph} px · ${shapeName}${roundable(this.s.shape) && this.s.round > 0 ? ` · 모서리 ${Math.round(this.s.round * 100)}%` : ''}`;
+    const inner = Math.max(1, this.o.width - 2 * this.o.border);
+    const hmm = inner * (this.s.crop.h * this.RH) / (this.s.crop.w * this.RW);
+    this.info.textContent = `${shapeName}${roundable(this.s.shape) && this.s.round > 0 ? ` · 모서리 ${Math.round(this.s.round * 100)}%` : ''}` +
+      ` · 모양 ${inner.toFixed(1)} × ${hmm.toFixed(1)} mm · 테두리 ${this.o.border} mm`;
   }
 
   handlePoints(cr) {
@@ -680,7 +624,6 @@ export class Editor {
       return t.dx ? 'ew-resize' : 'ns-resize';
     };
     cv.addEventListener('pointerdown', (e) => {
-      if (this.cropPanel.hidden) return;
       const [px, py] = local(e);
       const t = hit(px, py);
       const c = this.s.crop;
@@ -688,7 +631,6 @@ export class Editor {
       const [ix, iy] = toImg(px, py);
       if (t) drag = { ...t, R, ix, iy };
       else {
-        // start a new box from here
         const cx = Math.max(0, Math.min(this.RW, ix)), cy = Math.max(0, Math.min(this.RH, iy));
         drag = { dx: 1, dy: 1, fresh: true, R: { x0: cx, y0: cy, x1: cx, y1: cy }, ix, iy };
       }
@@ -698,7 +640,7 @@ export class Editor {
     cv.addEventListener('pointermove', (e) => {
       const [px, py] = local(e);
       if (!drag) {
-        if (!this.cropPanel.hidden) cv.style.cursor = cursorFor(hit(px, py));
+        cv.style.cursor = cursorFor(hit(px, py));
         return;
       }
       const [ix, iy] = toImg(px, py);
@@ -738,14 +680,13 @@ export class Editor {
       const r = this.ratio();
       let dx = d.dx, dy = d.dy;
       if (d.fresh) {
-        // a new box grows toward wherever the pointer goes
         dx = ix >= R.x0 ? 1 : -1;
         dy = iy >= R.y0 ? 1 : -1;
       }
       const px = Math.max(0, Math.min(RW, ix)), py = Math.max(0, Math.min(RH, iy));
       if (dx && dy) {
-        const ax = dx > 0 ? (d.fresh ? R.x0 : x0) : (d.fresh ? R.x0 : x1);
-        const ay = dy > 0 ? (d.fresh ? R.y0 : y0) : (d.fresh ? R.y0 : y1);
+        const ax = d.fresh ? R.x0 : dx > 0 ? x0 : x1;
+        const ay = d.fresh ? R.y0 : dy > 0 ? y0 : y1;
         let w = Math.max(min, (px - ax) * dx), hh = Math.max(min, (py - ay) * dy);
         const maxW = dx > 0 ? RW - ax : ax, maxH = dy > 0 ? RH - ay : ay;
         if (r) {

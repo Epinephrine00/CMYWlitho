@@ -23,13 +23,13 @@ self.onmessage = async (e) => {
   }
 };
 
-async function handleProcess({ id, params, rgba, nx, ny, mask }) {
+async function handleProcess({ id, params, rgba, nx, ny, shape }) {
   const progress = (p, label) => post({ type: 'progress', id, p, label });
-  const res = processImage(params, new Uint8ClampedArray(rgba), nx, ny, progress, mask ? new Uint8Array(mask) : null);
+  const res = processImage(params, new Uint8ClampedArray(rgba), nx, ny, progress, shape ? { s: shape.s, bits: new Uint8Array(shape.bits) } : null);
   const meshes = [];
   for (let b = 0; b < 4; b++) {
     progress(0.55 + b * 0.1, `${BODY_NAMES[b]} 메쉬 생성 중`);
-    meshes.push(meshBody(res.bodies[b], res.NX, res.NY, res.pitch, res.zLv));
+    meshes.push(meshBody(res.bodies[b], res.NX, res.NY, res.pitch, res.zLv, {}, res.cut, res.bodiesOut[b]));
   }
   last = { res, meshes, params };
   progress(0.97, '미리보기 준비');
@@ -91,7 +91,7 @@ async function handleExport({ id, format, colors, baseName }) {
     progress(0.1, 'STEP용 면 구성 중');
     const r = last.res;
     const sparts = parts.map((p) => {
-      const m = meshBody(r.bodies[p.b], r.NX, r.NY, r.pitch, r.zLv, { polys: true, uvs: false, nudge: false });
+      const m = meshBody(r.bodies[p.b], r.NX, r.NY, r.pitch, r.zLv, { polys: true, uvs: false, nudge: false }, r.cut, r.bodiesOut[p.b]);
       return { ...p, mesh: m };
     });
     progress(0.4, 'STEP 작성 중');
